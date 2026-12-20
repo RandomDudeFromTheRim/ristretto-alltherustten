@@ -114,6 +114,8 @@ pub(super) fn is_daemon_blocking_method(class: &Class, method: &Method) -> bool 
         || (cname == "java/util/concurrent/locks/LockSupport"
             && matches!(mname, "park" | "parkNanos" | "parkUntil"))
         || (cname == "java/util/concurrent/ForkJoinWorkerThread" && mname == "run")
+        || (cname == "java/util/concurrent/ForkJoinPool"
+            && matches!(mname, "runWorker" | "awaitWork"))
         || (cname == "java/util/concurrent/ThreadPoolExecutor" && mname == "runWorker")
         || (cname == "java/util/TimerThread" && matches!(mname, "run" | "mainLoop"))
 }
@@ -132,9 +134,8 @@ pub(crate) fn is_stack_sensitive_method(class: &Class, method: &Method) -> bool 
         || cname.starts_with("jdk/internal/vm/Continuation")
         || cname.starts_with("java/lang/VirtualThread")
         || cname.starts_with("java/lang/ScopedValue")
-        || cname.starts_with("jdk/internal/misc/CarrierThread")
-        || cname.starts_with("java/util/concurrent/ForkJoinPool")
-        || cname.starts_with("java/util/concurrent/ForkJoinWorkerThread")
+        || cname == "jdk/internal/misc/CarrierThread"
+        || cname.starts_with("jdk/internal/misc/CarrierThread$")
         || (cname == "java/lang/Thread" && method.name() == "runWith")
     {
         return true;

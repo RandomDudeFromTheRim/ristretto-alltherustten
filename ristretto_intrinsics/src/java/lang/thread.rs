@@ -187,6 +187,28 @@ pub async fn current_carrier_thread<T: Thread + 'static>(
     Ok(Some(carrier))
 }
 
+/// Hardware spin-loop pause hint for `Thread.onSpinWait()V` (`@IntrinsicCandidate`).
+pub fn on_spin_wait_fast<T: Thread + 'static>(
+    _thread: &Arc<T>,
+    _args: &[BorrowedValue<'_>],
+) -> Result<Option<BorrowedReturn>> {
+    std::hint::spin_loop();
+    Ok(Some(BorrowedReturn::Void))
+}
+
+#[intrinsic_method(
+    "java/lang/Thread.onSpinWait()V",
+    GreaterThanOrEqual(JAVA_11),
+    fast_sync = on_spin_wait_fast
+)]
+pub fn on_spin_wait<T: Thread + 'static>(
+    _thread: Arc<T>,
+    _parameters: Parameters,
+) -> Result<Option<Value>> {
+    std::hint::spin_loop();
+    Ok(None)
+}
+
 /// Zero-async fast path for `Thread.currentThread()`.
 pub fn current_thread_fast<T: Thread + 'static>(
     thread: &Arc<T>,

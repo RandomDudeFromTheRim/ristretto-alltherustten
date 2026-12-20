@@ -3053,14 +3053,45 @@ impl Compiler {
         let may_touch_monitors = (cname == "java/lang/Object"
             && matches!(mname, "wait" | "wait0" | "notify" | "notifyAll"))
             || (cname == "java/lang/Thread" && mname == "holdsLock")
-            || matches!(cname, "jdk/internal/misc/Unsafe" | "sun/misc/Unsafe")
+            || (matches!(cname, "jdk/internal/misc/Unsafe" | "sun/misc/Unsafe")
+                && matches!(mname, "monitorEnter" | "monitorExit" | "tryMonitorEnter"))
             || cname.starts_with("java/lang/management/")
             || cname.starts_with("sun/management/");
         let pure_no_gc = (cname == "java/lang/System"
             && matches!(mname, "currentTimeMillis" | "nanoTime" | "identityHashCode"))
             || (cname == "java/lang/Object" && matches!(mname, "getClass" | "hashCode"))
             || (cname == "java/lang/Thread"
-                && matches!(mname, "currentThread" | "currentCarrierThread"))
+                && matches!(
+                    mname,
+                    "currentThread" | "currentCarrierThread" | "onSpinWait"
+                ))
+            || (matches!(cname, "jdk/internal/misc/Unsafe" | "sun/misc/Unsafe")
+                && (matches!(mname, "fullFence" | "loadFence" | "storeFence")
+                    || mname.starts_with("getBoolean")
+                    || mname.starts_with("getByte")
+                    || mname.starts_with("getChar")
+                    || mname.starts_with("getShort")
+                    || mname.starts_with("getInt")
+                    || mname.starts_with("getLong")
+                    || mname.starts_with("getFloat")
+                    || mname.starts_with("getDouble")
+                    || mname.starts_with("putBoolean")
+                    || mname.starts_with("putByte")
+                    || mname.starts_with("putChar")
+                    || mname.starts_with("putShort")
+                    || mname.starts_with("putInt")
+                    || mname.starts_with("putLong")
+                    || mname.starts_with("putFloat")
+                    || mname.starts_with("putDouble")
+                    || matches!(
+                        mname,
+                        "compareAndSetInt"
+                            | "compareAndSetLong"
+                            | "compareAndExchangeByte"
+                            | "compareAndExchangeShort"
+                            | "compareAndExchangeInt"
+                            | "compareAndExchangeLong"
+                    )))
             || (cname == "java/lang/Class"
                 && matches!(
                     mname,

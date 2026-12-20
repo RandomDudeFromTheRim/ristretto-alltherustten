@@ -1,5 +1,6 @@
 use crate::foreign_memory;
 use crate::jdk;
+pub use crate::jdk::internal::misc::r#unsafe::{full_fence_fast, load_fence_fast, store_fence_fast};
 use ristretto_classfile::JAVA_8;
 use ristretto_classfile::VersionSpecification::LessThanOrEqual;
 use ristretto_classloader::Value;
@@ -142,7 +143,11 @@ pub fn free_memory<T: Thread + 'static>(
     jdk::internal::misc::r#unsafe::free_memory_0(thread, parameters)
 }
 
-#[intrinsic_method("sun/misc/Unsafe.fullFence()V", LessThanOrEqual(JAVA_8))]
+#[intrinsic_method(
+    "sun/misc/Unsafe.fullFence()V",
+    LessThanOrEqual(JAVA_8),
+    fast_sync = full_fence_fast
+)]
 pub fn full_fence<T: Thread + 'static>(
     thread: Arc<T>,
     parameters: Parameters,
@@ -451,7 +456,11 @@ pub async fn get_short_volatile<T: Thread + 'static>(
     jdk::internal::misc::r#unsafe::get_short_volatile(thread, parameters).await
 }
 
-#[intrinsic_method("sun/misc/Unsafe.loadFence()V", LessThanOrEqual(JAVA_8))]
+#[intrinsic_method(
+    "sun/misc/Unsafe.loadFence()V",
+    LessThanOrEqual(JAVA_8),
+    fast_sync = load_fence_fast
+)]
 pub fn load_fence<T: Thread + 'static>(
     thread: Arc<T>,
     parameters: Parameters,
@@ -924,7 +933,11 @@ pub async fn static_field_offset<T: Thread + 'static>(
     jdk::internal::misc::r#unsafe::static_field_offset_0(thread, parameters).await
 }
 
-#[intrinsic_method("sun/misc/Unsafe.storeFence()V", LessThanOrEqual(JAVA_8))]
+#[intrinsic_method(
+    "sun/misc/Unsafe.storeFence()V",
+    LessThanOrEqual(JAVA_8),
+    fast_sync = store_fence_fast
+)]
 pub fn store_fence<T: Thread + 'static>(
     thread: Arc<T>,
     parameters: Parameters,

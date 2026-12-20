@@ -2,7 +2,7 @@ use super::REFERENCE_SIZE;
 use crate::java::lang::thread::{ThreadState, set_thread_status};
 use ristretto_classfile::VersionSpecification::{Between, Equal, GreaterThanOrEqual};
 use ristretto_classfile::{JAVA_11, JAVA_17};
-use ristretto_classloader::{FlatReferenceMut, Value};
+use ristretto_classloader::{BorrowedReturn, BorrowedValue, FlatReferenceMut, Value};
 use ristretto_macros::intrinsic_method;
 use ristretto_types::{Parameters, Result, Thread, VM};
 use std::sync::Arc;
@@ -16,7 +16,20 @@ pub fn address_size_0<T: Thread + 'static>(
     Ok(Some(Value::Int(pointer_size)))
 }
 
-#[intrinsic_method("jdk/internal/misc/Unsafe.fullFence()V", GreaterThanOrEqual(JAVA_11))]
+/// Zero-overhead fast path for `Unsafe.fullFence()V`.
+pub fn full_fence_fast<T: Thread + 'static>(
+    _thread: &Arc<T>,
+    _args: &[BorrowedValue<'_>],
+) -> Result<Option<BorrowedReturn>> {
+    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+    Ok(Some(BorrowedReturn::Void))
+}
+
+#[intrinsic_method(
+    "jdk/internal/misc/Unsafe.fullFence()V",
+    GreaterThanOrEqual(JAVA_11),
+    fast_sync = full_fence_fast
+)]
 pub fn full_fence<T: Thread + 'static>(
     _thread: Arc<T>,
     _parameters: Parameters,
@@ -74,7 +87,20 @@ pub fn is_big_endian_0<T: Thread + 'static>(
     Ok(Some(Value::from(big_endian)))
 }
 
-#[intrinsic_method("jdk/internal/misc/Unsafe.loadFence()V", Between(JAVA_11, JAVA_17))]
+/// Zero-overhead fast path for `Unsafe.loadFence()V`.
+pub fn load_fence_fast<T: Thread + 'static>(
+    _thread: &Arc<T>,
+    _args: &[BorrowedValue<'_>],
+) -> Result<Option<BorrowedReturn>> {
+    std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+    Ok(Some(BorrowedReturn::Void))
+}
+
+#[intrinsic_method(
+    "jdk/internal/misc/Unsafe.loadFence()V",
+    Between(JAVA_11, JAVA_17),
+    fast_sync = load_fence_fast
+)]
 pub fn load_fence<T: Thread + 'static>(
     _thread: Arc<T>,
     _parameters: Parameters,
@@ -169,7 +195,20 @@ pub async fn register_natives<T: Thread + 'static>(
     Ok(None)
 }
 
-#[intrinsic_method("jdk/internal/misc/Unsafe.storeFence()V", Between(JAVA_11, JAVA_17))]
+/// Zero-overhead fast path for `Unsafe.storeFence()V`.
+pub fn store_fence_fast<T: Thread + 'static>(
+    _thread: &Arc<T>,
+    _args: &[BorrowedValue<'_>],
+) -> Result<Option<BorrowedReturn>> {
+    std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+    Ok(Some(BorrowedReturn::Void))
+}
+
+#[intrinsic_method(
+    "jdk/internal/misc/Unsafe.storeFence()V",
+    Between(JAVA_11, JAVA_17),
+    fast_sync = store_fence_fast
+)]
 pub fn store_fence<T: Thread + 'static>(
     _thread: Arc<T>,
     _parameters: Parameters,

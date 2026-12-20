@@ -158,8 +158,14 @@ pub(crate) fn format_counters_report() -> String {
             })
             .collect();
         rows.sort_by(|a, b| b.2.cmp(&a.2));
-        let _ = writeln!(out, "\n--- Top 25 Hot Async Invoke Sites (sampled) ---");
-        for (site, count, ns) in rows.into_iter().take(25) {
+        let _ = writeln!(out, "\n--- Top 20 Hot Async Invoke Sites by total_ms ---");
+        for (site, count, ns) in rows.iter().take(20) {
+            let ms = ns / 1_000_000;
+            let _ = writeln!(out, "  samples={count:<8} total_ms={ms:<8} {site}");
+        }
+        rows.sort_by(|a, b| b.1.cmp(&a.1));
+        let _ = writeln!(out, "\n--- Top 20 Hot Async Invoke Sites by sample count ---");
+        for (site, count, ns) in rows.iter().take(20) {
             let ms = ns / 1_000_000;
             let _ = writeln!(out, "  samples={count:<8} total_ms={ms:<8} {site}");
         }

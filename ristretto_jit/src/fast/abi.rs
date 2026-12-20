@@ -1427,6 +1427,23 @@ pub struct DeoptSite {
     pub reason: DeoptReason,
 }
 
+/// Cached synchronous fast-dispatch descriptor for a polymorphic `java/lang/invoke/VarHandle`
+/// call site, delegating directly to the JIT-compiled JDK `VarForm` static accessor method.
+#[derive(Clone, Copy, Debug)]
+pub struct VarHandleFastEntry {
+    /// Expected concrete `VarHandle` receiver `type_id` (e.g. `VarHandleReferences$FieldInstanceReadWrite`).
+    pub recv_tid: u32,
+    /// Byte offset of `java/lang/invoke/VarHandle.exact` (`boolean` field; fast path requires `0`).
+    pub exact_byte_offset: u32,
+    /// Entry point address of the compiled static `VarForm` accessor `FastFunction`.
+    pub accessor_fn_ptr: usize,
+    /// If `true`, the call site has `void` return type and discards the accessor's return value.
+    pub discard_return: bool,
+    /// Optional raw `Arc<Class>` pointer (retained in `FastIcTable::owners`) for synchronous
+    /// reference return-type cast checking when the call site expects a narrower reference type.
+    pub ret_check_class_ptr: usize,
+}
+
 /// Pinned inline-cache storage owned by a single [`FastFunction`].
 pub struct FastIcTable {
     pub allocs: Box<[AllocIc]>,
@@ -1472,6 +1489,9 @@ pub struct FastIcTable {
     /// Synchronous dispatch cache for `CallIc::MEGAMORPHIC` sites mapping `(ic_addr, recv_tid) -> fn_ptr`.
     /// Cleared on [`Self::reset_calls`] under `call_epoch` fencing.
     megamorphic: RwLock<AHashMap<(usize, u32), usize>>,
+    /// Synchronous dispatch cache for polymorphic `VarHandle` sites mapping `ic_addr -> entry`.
+    /// Cleared on [`Self::reset_calls`] under `call_epoch` fencing.
+    varhandles: RwLock<AHashMap<usize, VarHandleFastEntry>>,
     owners: Mutex<Vec<Arc<dyn Any + Send + Sync>>>,
 }
 
@@ -1581,6 +1601,7 @@ impl FastIcTable {
             safepoint_tier2_checked: AtomicU32::new(0),
             call_epoch: AtomicU64::new(0),
             megamorphic: RwLock::new(AHashMap::default()),
+            varhandles: RwLock::new(AHashMap::default()),
             owners: Mutex::new(Vec::new()),
         }
     }
@@ -2245,6 +2266,67 @@ impl FastIcTable {
                 _ => {}
             }
         }
+        if let Some((new_fn_ptr, new_owner)) = replacement {
+            let mut vh_guard = self
+                .varhandles
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut updated = false;
+            for entry in vh_guard.values_mut() {
+                if entry.accessor_fn_ptr == old_fn_ptr {
+                    entry.accessor_fn_ptr = new_fn_ptr;
+                    updated = true;
+                }
+            }
+            drop(vh_guard);
+            if updated {
+                self.retain_owner(Arc::clone(new_owner));
+            }
+        } else {
+            self.varhandles
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .retain(|_, entry| entry.accessor_fn_ptr != old_fn_ptr);
+        }
+    }
+
+    /// Looks up a cached synchronous `VarHandle` fast-dispatch entry for `ic_addr`.
+    #[inline]
+    #[must_use]
+    pub fn lookup_varhandle(&self, ic_addr: usize) -> Option<VarHandleFastEntry> {
+        self.varhandles
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&ic_addr)
+            .copied()
+    }
+
+    /// Publishes a synchronous `VarHandle` fast-dispatch entry for `ic_addr` under `call_epoch`
+    /// fencing, retaining `owners` for the lifetime of this IC table.
+    pub fn insert_varhandle(
+        &self,
+        expected_epoch: u64,
+        ic_addr: usize,
+        entry: VarHandleFastEntry,
+        callee_owner: Arc<dyn Any + Send + Sync>,
+        ret_class_owner: Option<Arc<dyn Any + Send + Sync>>,
+    ) -> bool {
+        if self.call_epoch.load(Ordering::Acquire) != expected_epoch {
+            return false;
+        }
+        self.retain_owner(callee_owner);
+        if let Some(rc) = ret_class_owner {
+            self.retain_owner(rc);
+        }
+        let mut guard = self
+            .varhandles
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.call_epoch.load(Ordering::Acquire) != expected_epoch {
+            return false;
+        }
+        guard.insert(ic_addr, entry);
+        true
     }
 
     /// Returns the pinned address of the per-function CHA validity flag (`1` = valid, `0` = invalidated).
@@ -2267,6 +2349,10 @@ impl FastIcTable {
         self.t1_promote_ready.store(0, Ordering::Release);
         self.call_epoch.fetch_add(1, Ordering::SeqCst);
         self.megamorphic
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        self.varhandles
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
@@ -2303,6 +2389,17 @@ impl FastIcTable {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             for &(_, tid) in mega.keys() {
                 if tid != 0 && contains_type_id(tid) {
+                    return true;
+                }
+            }
+        }
+        {
+            let vhs = self
+                .varhandles
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for entry in vhs.values() {
+                if entry.recv_tid != 0 && contains_type_id(entry.recv_tid) {
                     return true;
                 }
             }

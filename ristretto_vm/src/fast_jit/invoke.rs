@@ -9,11 +9,14 @@ use crate::instruction::{select_interface_target_for_thread, select_virtual_targ
 use crate::intrinsic_methods::IntrinsicMethod;
 use crate::method_ref_cache::InvokeKind;
 use ristretto_classfile::{ClassAccessFlags, FieldType, JavaStr, MethodAccessFlags};
+use ristretto_classloader::gc_object::{
+    flat_header_class_ref, flat_heap_ref_class_name, primitive_array_class_name,
+};
 use ristretto_classloader::{Class, GcObject, Method, Value};
-use ristretto_gc::{HeapRef, ObjectHeader};
+use ristretto_gc::{HeapRef, ObjectHeader, TYPE_ID_DOUBLE_ARRAY};
 use ristretto_jit::fast::{
     CallIc, CallIcTarget, FAST_INVOKE_INTERFACE, FAST_INVOKE_SPECIAL, FAST_INVOKE_STATIC,
-    FAST_INVOKE_VIRTUAL, FastFunction, FastIcTable, FastJitContext,
+    FAST_INVOKE_VIRTUAL, FastFunction, FastIcTable, FastJitContext, VarHandleFastEntry,
 };
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -73,6 +76,92 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                         unsafe { FastFunction::call_raw_addr(fn_ptr, jit_ctx, raw_args_slice) }
                     });
                     return ret as i64;
+                }
+            }
+
+            // Fast synchronous dispatch for polymorphic `java/lang/invoke/VarHandle` sites:
+            // delegates directly to the JIT-compiled JDK `VarForm` static accessor method when
+            // receiver `type_id` matches and `VarHandle.exact == false`, bypassing
+            // `run_async_gc_safe`, `block_in_place`, and `FastStackSyncGuard`.
+            if !ic_ptr.is_null()
+                && let Some(&raw_recv) = raw_args_slice.first()
+                && raw_recv != 0
+                && let Some(vh) = ic_table.lookup_varhandle(ic_ptr as usize)
+            {
+                // SAFETY: receiver is non-null and rooted by the caller's ShadowFrame.
+                let recv_tid = unsafe { (*(raw_recv as usize as *const ObjectHeader)).type_id };
+                if recv_tid == vh.recv_tid {
+                    // SAFETY: `vh.exact_byte_offset` is the verified byte offset of `VarHandle.exact`.
+                    let is_exact = unsafe {
+                        *((raw_recv as usize as *const u8).add(vh.exact_byte_offset as usize))
+                    };
+                    if is_exact == 0 {
+                        if crate::perf_profile::is_enabled() {
+                            crate::perf_profile::record_invoke_mega_hit();
+                        }
+                        let ret = with_fast_jit_stack(|| {
+                            // SAFETY: `vh.accessor_fn_ptr` is retained in `ic_table.owners`,
+                            // `jit_ctx` is live, and caller's ShadowFrame roots args.
+                            unsafe {
+                                FastFunction::call_raw_addr(
+                                    vh.accessor_fn_ptr,
+                                    jit_ctx,
+                                    raw_args_slice,
+                                )
+                            }
+                        });
+                        if jit_ctx.pending_exception != 0 {
+                            return 0;
+                        }
+                        if vh.discard_return {
+                            return 0;
+                        }
+                        if vh.ret_check_class_ptr != 0 && ret != 0 {
+                            let ret_hdr = ret as usize as *mut ObjectHeader;
+                            // SAFETY: returned object is live on attached mutator thread.
+                            let ret_tid = unsafe { (*ret_hdr).type_id };
+                            // SAFETY: `ret_check_class_ptr` is retained in `ic_table.owners`.
+                            let target = unsafe { &*(vh.ret_check_class_ptr as *const Class) };
+                            let ok = if ret_tid <= TYPE_ID_DOUBLE_ARRAY {
+                                primitive_array_class_name(ret_tid).is_some_and(|p| {
+                                    target.name() == p
+                                        || matches!(
+                                            target.name(),
+                                            "java/lang/Object"
+                                                | "java/lang/Cloneable"
+                                                | "java/io/Serializable"
+                                        )
+                                })
+                            } else {
+                                // SAFETY: `ret_hdr` is a live flat object in `vm_ctx.gc`.
+                                unsafe { flat_header_class_ref(vm_ctx.gc, ret_hdr) }
+                                    .and_then(|c| {
+                                        ristretto_types::try_is_assignable_from_sync(target, c)
+                                    })
+                                    .unwrap_or(false)
+                            };
+                            if !ok {
+                                // SAFETY: `ret_hdr` is live in `vm_ctx.gc`.
+                                let src_name = unsafe {
+                                    flat_heap_ref_class_name(vm_ctx.gc, HeapRef(ret_hdr))
+                                }
+                                .unwrap_or_else(|_| "java/lang/Object".to_owned())
+                                .replace('/', ".");
+                                record_error(
+                                    jit_ctx,
+                                    vm_ctx,
+                                    bci,
+                                    crate::JavaError::ClassCastException {
+                                        source_class_name: src_name,
+                                        target_class_name: target.name().replace('/', "."),
+                                    }
+                                    .into(),
+                                );
+                                return 0;
+                            }
+                        }
+                        return ret as i64;
+                    }
                 }
             }
 
@@ -445,14 +534,38 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                     } else {
                         None
                     };
+                    let promoted_varhandle = if resolved.is_polymorphic
+                        && resolved.declaring_class.name() == "java/lang/invoke/VarHandle"
+                        && !vm.is_debug_active()
+                        && !thread.has_mounted_continuation()
+                        && recv_tid != 0
+                        && let Some(recv) = parameters.first()
+                    {
+                        try_resolve_varhandle_fast_entry(
+                            &vm,
+                            &thread,
+                            &caller_class,
+                            recv,
+                            recv_tid,
+                            resolved.method.name(),
+                            &resolved.method_descriptor,
+                        )
+                        .await
+                    } else {
+                        None
+                    };
                     let permanently_slow = !direct_jit_eligible
                         || vm
                             .compiler()
                             .is_none_or(|c| c.is_fast_rejected(&target_class, &target_method));
+                    let profile_target = crate::perf_profile::is_enabled()
+                        .then(|| format!("{}.{}", target_class.name(), target_method.name()));
                     Ok(InvokeSlowOutcome::Executed {
                         result,
                         ret_type,
                         promoted_callee,
+                        promoted_varhandle,
+                        profile_target,
                         recv_tid,
                         devirtualizable,
                         mark_slow_only: cache_target_in_ic
@@ -503,12 +616,18 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                             ),
                             Ok(InvokeSlowOutcome::Executed {
                                 promoted_callee,
+                                promoted_varhandle,
+                                profile_target,
                                 mark_slow_only,
                                 ..
-                            }) => format!(
-                                "{caller}@{bci} [Executed promoted={} slow_only={mark_slow_only}]",
-                                promoted_callee.is_some()
-                            ),
+                            }) => {
+                                let tgt = profile_target.as_deref().unwrap_or("?");
+                                format!(
+                                    "{caller}@{bci} -> {tgt} [Executed promoted={} vh={} slow_only={mark_slow_only}]",
+                                    promoted_callee.is_some(),
+                                    promoted_varhandle.is_some()
+                                )
+                            }
                             Ok(InvokeSlowOutcome::NoopInit) => format!("{caller}@{bci} [NoopInit]"),
                             Err(_) => format!("{caller}@{bci} [Err]"),
                         }
@@ -605,10 +724,23 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                     result,
                     ret_type,
                     promoted_callee,
+                    promoted_varhandle,
+                    profile_target: _,
                     recv_tid,
                     devirtualizable,
                     mark_slow_only,
                 }) => {
+                    if let Some((vh_entry, vh_fn, vh_ret_cls)) = promoted_varhandle
+                        && !ic_ptr.is_null()
+                    {
+                        let _ = ic_table.insert_varhandle(
+                            call_epoch,
+                            ic_ptr as usize,
+                            vh_entry,
+                            vh_fn,
+                            vh_ret_cls.map(|c| c as Arc<dyn std::any::Any + Send + Sync>),
+                        );
+                    }
                     if let Some(ic) = ic_opt {
                         if let Some(callee_fn) = promoted_callee {
                             let fn_ptr = callee_fn.entry_point_addr();
@@ -759,8 +891,224 @@ enum InvokeSlowOutcome {
         result: Option<Value>,
         ret_type: Option<FieldType>,
         promoted_callee: Option<Arc<FastFunction>>,
+        promoted_varhandle: Option<(VarHandleFastEntry, Arc<FastFunction>, Option<Arc<Class>>)>,
+        profile_target: Option<String>,
         recv_tid: u32,
         devirtualizable: bool,
         mark_slow_only: bool,
     },
+}
+
+fn varhandle_mode_ordinal(method_name: &str) -> Option<usize> {
+    match method_name {
+        "get" => Some(0),
+        "set" => Some(1),
+        "getVolatile" => Some(2),
+        "setVolatile" => Some(3),
+        "getAcquire" => Some(4),
+        "setRelease" => Some(5),
+        "getOpaque" => Some(6),
+        "setOpaque" => Some(7),
+        "compareAndSet" => Some(8),
+        "compareAndExchange" => Some(9),
+        "compareAndExchangeAcquire" => Some(10),
+        "compareAndExchangeRelease" => Some(11),
+        "weakCompareAndSetPlain" => Some(12),
+        "weakCompareAndSet" => Some(13),
+        "weakCompareAndSetAcquire" => Some(14),
+        "weakCompareAndSetRelease" => Some(15),
+        "getAndSet" => Some(16),
+        "getAndSetAcquire" => Some(17),
+        "getAndSetRelease" => Some(18),
+        "getAndAdd" => Some(19),
+        "getAndAddAcquire" => Some(20),
+        "getAndAddRelease" => Some(21),
+        "getAndBitwiseOr" => Some(22),
+        "getAndBitwiseOrRelease" => Some(23),
+        "getAndBitwiseOrAcquire" => Some(24),
+        "getAndBitwiseAnd" => Some(25),
+        "getAndBitwiseAndRelease" => Some(26),
+        "getAndBitwiseAndAcquire" => Some(27),
+        "getAndBitwiseXor" => Some(28),
+        "getAndBitwiseXorRelease" => Some(29),
+        "getAndBitwiseXorAcquire" => Some(30),
+        _ => None,
+    }
+}
+
+fn same_varhandle_fast_erasure(acc_ft: &FieldType, site_ft: &FieldType) -> bool {
+    match (acc_ft, site_ft) {
+        (FieldType::Base(a), FieldType::Base(b)) => a == b,
+        (
+            FieldType::Object(_) | FieldType::Array(_),
+            FieldType::Object(_) | FieldType::Array(_),
+        ) => true,
+        _ => false,
+    }
+}
+
+async fn try_resolve_varhandle_fast_entry(
+    vm: &Arc<crate::VM>,
+    thread: &Arc<crate::Thread>,
+    caller_class: &Arc<Class>,
+    recv: &Value,
+    recv_tid: u32,
+    method_name: &str,
+    site_descriptor: &str,
+) -> Option<(VarHandleFastEntry, Arc<FastFunction>, Option<Arc<Class>>)> {
+    let mode_ordinal = varhandle_mode_ordinal(method_name)?;
+    let compiler = vm.compiler()?;
+
+    let (vh_class, vform, exact_byte_offset) = {
+        let vh_ref = recv.as_object_ref().ok()?;
+        let vh_class = vh_ref.class().clone();
+        let cname = vh_class.name();
+        // Only direct built-in JDK VarHandle subclasses (never Lazy/Indirect/ByteArrayView/MemorySegment).
+        if !cname.starts_with("java/lang/invoke/VarHandle")
+            || cname.starts_with("java/lang/invoke/VarHandleByteArrayAs")
+            || cname.contains("MemorySegment")
+            || vh_class.is_unloadable()
+        {
+            return None;
+        }
+        // Preserve JDK's plain array assignment check order (`Array` + `Set` uses async path).
+        if mode_ordinal == 1 && cname.ends_with("$Array") {
+            return None;
+        }
+        if vh_ref.value("exact").ok()?.as_bool().ok()? {
+            return None;
+        }
+        let vform = vh_ref.value("vform").ok()?;
+        if vform.is_null() {
+            return None;
+        }
+        // Locate `VarHandle.exact` byte offset in `vh_class`'s flat layout.
+        let (decl_cls, exact_field) = vh_class.resolve_field("exact", None).ok().flatten()?;
+        let slot = decl_cls.field_storage_slot(&exact_field).ok()?;
+        let (exact_byte_offset, _) = decl_cls.field_byte_offset(slot).ok()?;
+        (vh_class, vform, exact_byte_offset)
+    };
+
+    let member = thread
+        .try_invoke(
+            "java/lang/invoke/VarForm",
+            "getMemberName(I)Ljava/lang/invoke/MemberName;",
+            &[vform, Value::Int(i32::try_from(mode_ordinal).ok()?)],
+        )
+        .await
+        .ok()?;
+    if member.is_null() {
+        return None;
+    }
+
+    let (clazz_val, acc_name, acc_type_val) = {
+        let m = member.as_object_ref().ok()?;
+        let clazz = m.value("clazz").ok()?;
+        let name = m.value("name").ok()?.as_string().ok()?;
+        let mtype = m.value("type").ok()?;
+        if clazz.is_null() || mtype.is_null() {
+            return None;
+        }
+        (clazz, name, mtype)
+    };
+
+    let acc_desc = {
+        let cached = acc_type_val
+            .as_object_ref()
+            .ok()?
+            .value("methodDescriptor")
+            .ok()
+            .filter(|v| !v.is_null())
+            .and_then(|v| v.as_string().ok());
+        if let Some(d) = cached {
+            d
+        } else {
+            thread
+                .try_invoke(
+                    "java/lang/invoke/MethodType",
+                    "toMethodDescriptorString()Ljava/lang/String;",
+                    std::slice::from_ref(&acc_type_val),
+                )
+                .await
+                .ok()?
+                .as_string()
+                .ok()?
+        }
+    };
+
+    let acc_class =
+        ristretto_intrinsics::java::lang::class::get_class_no_init(&**thread, &clazz_val)
+            .await
+            .ok()?;
+    if acc_class.is_unloadable() {
+        return None;
+    }
+    let acc_method = acc_class.method(&acc_name, &acc_desc)?;
+    if !acc_method.is_static() || acc_method.is_native() {
+        return None;
+    }
+
+    let acc_desc_j = JavaStr::cow_from_str(&acc_desc);
+    let (acc_params, acc_ret) = FieldType::parse_method_descriptor(&acc_desc_j).ok()?;
+    let site_desc_j = JavaStr::cow_from_str(site_descriptor);
+    let (site_params, site_ret) = FieldType::parse_method_descriptor(&site_desc_j).ok()?;
+
+    if acc_params.len() != site_params.len() + 1 {
+        return None;
+    }
+    for (acc_ft, site_ft) in acc_params.iter().skip(1).zip(site_params.iter()) {
+        if !same_varhandle_fast_erasure(acc_ft, site_ft) {
+            return None;
+        }
+    }
+
+    let (discard_return, ret_check_class) = match (&site_ret, &acc_ret) {
+        (None, _) => (true, None),
+        (Some(s), Some(a)) if s == a => (false, None),
+        (Some(FieldType::Object(name)), Some(FieldType::Object(_) | FieldType::Array(_)))
+            if name == "java/lang/Object" =>
+        {
+            (false, None)
+        }
+        (
+            Some(site_ft @ (FieldType::Object(_) | FieldType::Array(_))),
+            Some(FieldType::Object(_) | FieldType::Array(_)),
+        ) => {
+            let target_name = match site_ft {
+                FieldType::Object(n) => n.clone(),
+                FieldType::Array(_) => JavaStr::cow_from_str(&site_ft.descriptor()).into_owned(),
+                FieldType::Base(_) => return None,
+            };
+            let target_cls =
+                crate::instruction::resolve_symbolic_class(thread, caller_class, &target_name)
+                    .await
+                    .ok()?;
+            if !caller_class.is_unloadable() && target_cls.is_unloadable() {
+                return None;
+            }
+            (false, Some(target_cls))
+        }
+        _ => return None,
+    };
+
+    let _ = vh_class;
+    let callee_fn = if let Some(existing) = compiler.lookup_fast_compiled(&acc_method) {
+        existing
+    } else {
+        compiler
+            .compile_fast_eager(vm, thread, &acc_class, &acc_method)
+            .await?
+    };
+
+    let ret_check_class_ptr = ret_check_class
+        .as_ref()
+        .map_or(0usize, |c| Arc::as_ptr(c) as usize);
+    let entry = VarHandleFastEntry {
+        recv_tid,
+        exact_byte_offset,
+        accessor_fn_ptr: callee_fn.entry_point_addr(),
+        discard_return,
+        ret_check_class_ptr,
+    };
+    Some((entry, callee_fn, ret_check_class))
 }
