@@ -963,9 +963,8 @@ async fn try_resolve_varhandle_fast_entry(
         let vh_ref = recv.as_object_ref().ok()?;
         let vh_class = vh_ref.class().clone();
         let cname = vh_class.name();
-        // Only direct built-in JDK VarHandle subclasses (never Lazy/Indirect/ByteArrayView/MemorySegment).
+        // Only direct built-in JDK VarHandle subclasses (never Lazy/Indirect/MemorySegment).
         if !cname.starts_with("java/lang/invoke/VarHandle")
-            || cname.starts_with("java/lang/invoke/VarHandleByteArrayAs")
             || cname.contains("MemorySegment")
             || vh_class.is_unloadable()
         {

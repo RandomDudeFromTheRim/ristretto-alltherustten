@@ -104,10 +104,10 @@ pub(super) fn is_daemon_blocking_method(class: &Class, method: &Method) -> bool 
         || cname.starts_with("java/lang/ref/Reference$")
         || cname == "java/lang/ref/Finalizer"
         || cname.starts_with("java/lang/ref/Finalizer$")
-        || cname == "java/lang/ref/ReferenceQueue"
-        || cname.starts_with("java/lang/ref/ReferenceQueue$")
-        || cname == "java/lang/ref/NativeReferenceQueue"
-        || cname.starts_with("java/lang/ref/NativeReferenceQueue$")
+        || (matches!(
+            cname,
+            "java/lang/ref/ReferenceQueue" | "java/lang/ref/NativeReferenceQueue"
+        ) && matches!(mname, "remove" | "remove0"))
         || cname.starts_with("jdk/internal/ref/CleanerImpl")
         || (cname == "java/lang/Object" && matches!(mname, "wait" | "wait0"))
         || (cname == "java/lang/Thread" && matches!(mname, "run" | "sleep" | "join"))

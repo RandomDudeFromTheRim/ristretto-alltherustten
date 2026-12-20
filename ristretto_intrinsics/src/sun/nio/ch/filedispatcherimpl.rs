@@ -435,13 +435,20 @@ async fn pread_internal<T: Thread + 'static>(
     let count = usize::try_from(count)?;
     let offset = u64::try_from(position)
         .map_err(|_| InternalError("pread0: negative position".to_string()))?;
-    let mut buf = vec![0u8; count];
-    let n = managed_files::read_at(&*vm, fd, &mut buf, offset)
+    let mut stack_buf = [0u8; 8192];
+    let mut heap_buf;
+    let buf: &mut [u8] = if let Some(slice) = stack_buf.get_mut(..count) {
+        slice
+    } else {
+        heap_buf = vec![0u8; count];
+        &mut heap_buf
+    };
+    let n = managed_files::read_at(&*vm, fd, buf, offset)
         .await
         .map_err(|e| JavaError::IoException(format!("pread0: {e}")))?;
 
     if n > 0 {
-        let bytes = bounds::range_to(&buf, ..n, "pread0")?;
+        let bytes = bounds::range_to(buf, ..n, "pread0")?;
         vm.native_memory().write_bytes(address, bytes);
     }
     let result = if n == 0 && count > 0 {

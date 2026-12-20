@@ -69,7 +69,7 @@ pub(crate) fn record_hot_site(key: &str, elapsed_ns: u64) {
     if let Some(entry) = map.get(key) {
         entry.0.fetch_add(1, Ordering::Relaxed);
         entry.1.fetch_add(elapsed_ns, Ordering::Relaxed);
-    } else if map.len() < 4096 {
+    } else if map.len() < 16_384 {
         let entry = map
             .entry(key.to_owned())
             .or_insert_with(|| (AtomicU64::new(0), AtomicU64::new(0)));
@@ -96,7 +96,7 @@ pub(crate) fn record_thread_sample(frame_key: &str) {
     let map = SAMPLE_FRAMES.get_or_init(DashMap::new);
     if let Some(entry) = map.get(frame_key) {
         entry.fetch_add(1, Ordering::Relaxed);
-    } else if map.len() < 4096 {
+    } else if map.len() < 16_384 {
         map.entry(frame_key.to_owned())
             .or_insert_with(|| AtomicU64::new(0))
             .fetch_add(1, Ordering::Relaxed);

@@ -713,41 +713,47 @@ pub(crate) async fn read_at<V: VM + ?Sized>(
         // Tokio can return a sequential write count while the syscall is
         // still queued. Complete it before accessing the descriptor directly.
         file_handle.file.flush().await?;
-        let mut buf_clone = vec![0u8; buf.len()];
-        let result = tokio::task::spawn_blocking(move || {
+        let do_read_at = move |file_ref: &tokio::fs::File, dst: &mut [u8]| -> std::io::Result<usize> {
             #[cfg(target_family = "unix")]
             {
                 use std::os::unix::fs::FileExt;
-                positioned_file(&file_handle.file, |file| {
-                    file.read_at(&mut buf_clone, offset)
-                })
-                .map(|n| (n, buf_clone))
+                positioned_file(file_ref, |file| file.read_at(dst, offset))
             }
             #[cfg(target_family = "windows")]
             {
                 use std::io::{Seek, SeekFrom};
                 use std::os::windows::fs::FileExt;
-                positioned_file(&file_handle.file, |file| {
+                positioned_file(file_ref, |file| {
                     let saved_pos = file.stream_position()?;
-                    let result = file.seek_read(&mut buf_clone, offset);
+                    let result = file.seek_read(dst, offset);
                     let restore = file.seek(SeekFrom::Start(saved_pos));
                     let n = result?;
                     restore?;
-                    Ok::<_, std::io::Error>((n, buf_clone))
+                    Ok(n)
                 })
             }
-        })
-        .await
-        .map_err(std::io::Error::other)??;
-        let destination = buf
-            .get_mut(..result.0)
-            .ok_or_else(|| std::io::Error::other("read_at destination buffer too small"))?;
-        let source = result
-            .1
-            .get(..result.0)
-            .ok_or_else(|| std::io::Error::other("read_at source buffer too small"))?;
-        destination.copy_from_slice(source);
-        Ok(result.0)
+        };
+        if tokio::runtime::Handle::try_current()
+            .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+        {
+            tokio::task::block_in_place(|| do_read_at(&file_handle.file, buf))
+        } else {
+            let mut buf_clone = vec![0u8; buf.len()];
+            let result = tokio::task::spawn_blocking(move || {
+                do_read_at(&file_handle.file, &mut buf_clone).map(|n| (n, buf_clone))
+            })
+            .await
+            .map_err(std::io::Error::other)??;
+            let destination = buf
+                .get_mut(..result.0)
+                .ok_or_else(|| std::io::Error::other("read_at destination buffer too small"))?;
+            let source = result
+                .1
+                .get(..result.0)
+                .ok_or_else(|| std::io::Error::other("read_at source buffer too small"))?;
+            destination.copy_from_slice(source);
+            Ok(result.0)
+        }
     }
 
     #[cfg(target_os = "wasi")]
