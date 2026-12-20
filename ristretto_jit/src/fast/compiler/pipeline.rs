@@ -1443,9 +1443,14 @@ fn precount_method(
 
 #[cfg(not(target_family = "wasm"))]
 fn build_isa_flags(is_x86_64: bool) -> Result<Flags> {
+    build_isa_flags_with_opt(is_x86_64, "speed")
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn build_isa_flags_with_opt(is_x86_64: bool, opt_level: &str) -> Result<Flags> {
     let mut flag_builder = settings::builder();
     let settings = [
-        ("opt_level", "speed"),
+        ("opt_level", opt_level),
         ("enable_verifier", ENABLE_VERIFIER),
         ("enable_probestack", "true"),
         ("probestack_strategy", "inline"),
@@ -1517,15 +1522,19 @@ impl FastCompiler {
     #[cfg(not(target_family = "wasm"))]
     pub fn new() -> Result<Self> {
         let isa_builder = cranelift::native::builder().map_err(UnsupportedTargetISA)?;
-        let flags = build_isa_flags(cfg!(target_arch = "x86_64"))?;
+        let flags = build_isa_flags_with_opt(cfg!(target_arch = "x86_64"), "speed")?;
         let target_isa = isa_builder.finish(flags)?;
         if !matches!(target_isa.name(), "x64" | "aarch64" | "riscv64") {
             return Err(UnsupportedTargetISA(
                 "fast JIT compilation is only supported on x64, aarch64, and riscv64",
             ));
         }
+        let tier1_builder = cranelift::native::builder().map_err(UnsupportedTargetISA)?;
+        let tier1_flags = build_isa_flags_with_opt(cfg!(target_arch = "x86_64"), "none")?;
+        let tier1_isa = tier1_builder.finish(tier1_flags)?;
         Ok(Self {
             target_isa,
+            tier1_isa,
             arena_slot: Arc::new(Mutex::new(None)),
             stats: Arc::new(ArenaStats::default()),
         })
@@ -1679,8 +1688,16 @@ impl FastCompiler {
         inliner: &dyn InlineProvider,
     ) -> Result<FastFunction> {
         let arena = self.get_or_init_arena(helper_symbols)?;
+        // Use Cranelift `opt_level = "none"` (baseline C1-style codegen, skipping e-graph mid-end)
+        // for non-looping Tier-1 methods to cut startup compile latency dramatically, while
+        // preserving full `opt_level = "speed"` for looping methods and all Tier-2/T3/T4 compiles.
+        let compile_isa = if inliner.is_tier2() || Self::has_loop(method) {
+            self.target_isa.as_ref()
+        } else {
+            self.tier1_isa.as_ref()
+        };
         let compiled = compile_to_ir_and_code(
-            self.target_isa.as_ref(),
+            compile_isa,
             arena.helper_decls(),
             class_file,
             method,
@@ -1963,8 +1980,16 @@ impl FastCompiler {
         inliner: &dyn InlineProvider,
     ) -> Result<FastFunction> {
         let arena = self.get_or_init_arena(helper_symbols)?;
+        // Use Cranelift `opt_level = "none"` (baseline C1-style codegen, skipping e-graph mid-end)
+        // for non-looping Tier-1 methods to cut startup compile latency dramatically, while
+        // preserving full `opt_level = "speed"` for looping methods and all Tier-2/T3/T4 compiles.
+        let compile_isa = if inliner.is_tier2() || Self::has_loop(method) {
+            self.target_isa.as_ref()
+        } else {
+            self.tier1_isa.as_ref()
+        };
         let compiled = compile_to_ir_and_code(
-            self.target_isa.as_ref(),
+            compile_isa,
             arena.helper_decls(),
             class_file,
             method,
@@ -2079,7 +2104,7 @@ impl FastCompiler {
         helper_symbols: &[(&str, *const u8)],
     ) -> Result<FastFunction> {
         let arena = self.get_or_init_arena(helper_symbols)?;
-        let target_isa = self.target_isa.as_ref();
+        let target_isa = self.tier1_isa.as_ref();
         let (signature, mut module_ctx) = build_sync_intrinsic_trampoline_ir(
             CompileTarget::Native(target_isa),
             arena.helper_decls(),

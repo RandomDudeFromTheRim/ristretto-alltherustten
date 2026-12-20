@@ -8,7 +8,7 @@ use crate::instruction::method_resolver::resolve_method_ref_for_class_file;
 use crate::instruction::{select_interface_target_for_thread, select_virtual_target_for_thread};
 use crate::intrinsic_methods::IntrinsicMethod;
 use crate::method_ref_cache::InvokeKind;
-use ristretto_classfile::{ClassAccessFlags, FieldType, JavaStr, MethodAccessFlags};
+use ristretto_classfile::{BaseType, ClassAccessFlags, FieldType, JavaStr, MethodAccessFlags};
 use ristretto_classloader::gc_object::{
     flat_header_class_ref, flat_heap_ref_class_name, primitive_array_class_name,
 };
@@ -1106,12 +1106,29 @@ async fn try_resolve_varhandle_fast_entry(
         }
     }
 
-    let exact_descriptor_match = acc_params
-        .iter()
-        .skip(1)
-        .zip(site_params.iter())
-        .all(|(acc_ft, site_ft)| acc_ft == site_ft)
-        && acc_ret == site_ret;
+    let vh_cname = vh_class.name();
+    let is_byte_array_view =
+        fixed_type_by_class && vh_cname.ends_with("$ArrayHandle");
+    let exact_descriptor_match = if is_byte_array_view {
+        // `VarHandleByteArrayAs*$ArrayHandle` erases the leading `byte[]` coordinate to `Object`
+        // in its `VarForm` static accessor, while its true `accessModeType` requires `byte[]`.
+        site_params
+            .first()
+            .is_some_and(|ft| matches!(ft, FieldType::Array(inner) if **inner == FieldType::Base(BaseType::Byte)))
+            && acc_params
+                .iter()
+                .skip(2)
+                .zip(site_params.iter().skip(1))
+                .all(|(acc_ft, site_ft)| acc_ft == site_ft)
+            && acc_ret == site_ret
+    } else {
+        acc_params
+            .iter()
+            .skip(1)
+            .zip(site_params.iter())
+            .all(|(acc_ft, site_ft)| acc_ft == site_ft)
+            && acc_ret == site_ret
+    };
     let allow_exact = fixed_type_by_class && exact_descriptor_match;
     if is_exact && !allow_exact {
         return None;

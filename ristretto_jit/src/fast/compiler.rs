@@ -383,6 +383,8 @@ pub struct FastCompiler {
     #[cfg(not(target_family = "wasm"))]
     target_isa: OwnedTargetIsa,
     #[cfg(not(target_family = "wasm"))]
+    tier1_isa: OwnedTargetIsa,
+    #[cfg(not(target_family = "wasm"))]
     arena_slot: Arc<Mutex<Option<Arc<SharedJitArena>>>>,
     #[cfg(target_family = "wasm")]
     wasm_host: Arc<dyn crate::fast::abi::WasmJitHost>,
