@@ -396,7 +396,7 @@ async fn class_object_from_bytes_with_options<T: Thread + 'static>(
         ristretto_classloader::jfr::JfrPreparation::default()
     };
 
-    let class = if is_hidden {
+    let mut class = if is_hidden {
         let suffix = vm.next_hidden_class_suffix()?;
         let class = Class::from_hidden_with_options(
             defining_class_loader,
@@ -428,6 +428,36 @@ async fn class_object_from_bytes_with_options<T: Thread + 'static>(
     if super_class_index != 0 {
         let super_class_name = class.constant_pool().try_get_class(super_class_index)?;
         let super_class = resolve_derivation_class(thread, &class, super_class_name).await?;
+        // For custom ClassLoaders (e.g. ModLauncher's TransformingClassLoader), an indirect
+        // `jdk.jfr.Event` subclass's intermediate superclass may not have been loaded yet when
+        // `is_jfr_event_superclass` ran above. Now that `super_class` is derived, prepare JFR
+        // metadata/fields if it turns out to descend from `jdk.jfr.Event`.
+        if !jfr_is_event_subclass && super_class.is_jfr_event_hierarchy() {
+            let mut prepared_cf = class.class_file().clone();
+            let late_prep = ristretto_classloader::jfr::prepare_jfr_class_file(
+                &mut prepared_cf,
+                vm.java_class_file_version().major(),
+                true,
+            )?;
+            let saved_retransform_base = class.retransform_base_bytes();
+            let defining_loader = upgraded_loader.as_ref().map(Arc::downgrade);
+            class = if is_hidden {
+                let suffix = vm.next_hidden_class_suffix()?;
+                Class::from_hidden_with_options(
+                    defining_loader,
+                    prepared_cf,
+                    suffix,
+                    strong_loader_link,
+                )?
+            } else {
+                let rebuilt = Class::from(defining_loader, prepared_cf)?;
+                if let Some(base) = saved_retransform_base {
+                    rebuilt.set_retransform_base_bytes(Some(base));
+                }
+                rebuilt
+            };
+            class.apply_jfr_preparation(&late_prep);
+        }
         class.set_parent(Some(super_class))?;
     } else if class.name() != "java/lang/Object" {
         return Err(ClassFormatError(format!("Class {} has no superclass", class.name())).into());
@@ -442,6 +472,24 @@ async fn class_object_from_bytes_with_options<T: Thread + 'static>(
             interfaces.push(interface_class);
         }
         class.set_interfaces(interfaces)?;
+    }
+
+    // Assign the defining named module before hierarchy validation (JVMS §5.3.5) so sealed-class
+    // module checks compare the class's true module rather than `None` (unnamed).
+    if !is_hidden && class.module_name()?.is_none() {
+        let loader_val = match &upgraded_loader {
+            Some(loader) => loader.object().await.unwrap_or(Value::Object(None)),
+            None => Value::Object(None),
+        };
+        if let Some(module) = registry.package_module(&class, &loader_val)
+            && !module.is_null()
+            && let Ok(obj) = module.as_object_ref()
+            && let Ok(name_val) = obj.value("name")
+            && !name_val.is_null()
+            && let Ok(name) = name_val.as_string()
+        {
+            class.set_module_name(Some(name))?;
+        }
     }
 
     class.validate_hierarchy()?;

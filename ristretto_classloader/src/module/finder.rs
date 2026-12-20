@@ -357,21 +357,39 @@ impl ModulePathFinder {
         // Check for Automatic-Module-Name in manifest
         let manifest_module_name = Self::read_manifest_module_name(&mut archive);
 
-        // Collect all packages
+        // Collect all packages and META-INF/services entries (for automatic modules)
         let mut packages = BTreeSet::new();
+        let mut service_entries: Vec<(String, Vec<String>)> = Vec::new();
         for entry_index in 0..archive.len() {
-            let file = archive
+            let mut file = archive
                 .by_index(entry_index)
                 .map_err(|error| ModuleError::IoError(error.to_string()))?;
             let name = file
                 .name()
-                .map_err(|error| ModuleError::IoError(error.to_string()))?;
+                .map_err(|error| ModuleError::IoError(error.to_string()))?
+                .to_string();
             if name.to_ascii_lowercase().ends_with(".class")
                 && !name.starts_with("META-INF/")
                 && let Some((package, _)) = name.rsplit_once('/')
                 && !package.is_empty()
             {
                 packages.insert(package.to_string());
+            } else if let Some(service_name) = name.strip_prefix("META-INF/services/")
+                && !service_name.is_empty()
+                && !service_name.contains('/')
+            {
+                let mut content = String::new();
+                if std::io::Read::read_to_string(&mut file, &mut content).is_ok() {
+                    let impls: Vec<String> = content
+                        .lines()
+                        .map(|line| line.split('#').next().unwrap_or("").trim())
+                        .filter(|line| !line.is_empty())
+                        .map(|line| line.replace('.', "/"))
+                        .collect();
+                    if !impls.is_empty() {
+                        service_entries.push((service_name.replace('.', "/"), impls));
+                    }
+                }
             }
         }
 
@@ -391,11 +409,19 @@ impl ModulePathFinder {
         } else {
             // Create automatic module
             let jar_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            let descriptor = ModuleDescriptor::automatic_from_jar_name(
+            let mut descriptor = ModuleDescriptor::automatic_from_jar_name(
                 jar_name,
                 manifest_module_name.as_deref(),
                 packages,
             )?;
+            for (service, implementations) in service_entries {
+                descriptor
+                    .provides
+                    .push(super::descriptor::Provides {
+                        service,
+                        implementations,
+                    });
+            }
             Some((descriptor, true))
         };
 

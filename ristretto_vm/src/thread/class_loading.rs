@@ -1061,20 +1061,11 @@ impl Thread {
             return Err(error);
         }
 
-        // Step 8: Execute <clinit>, if present.
-        if let Some(class_initializer) = class.class_initializer()
-            && let Err(error) = self
-                .execute(class, &class_initializer, &[] as &[Value])
-                .await
-        {
-            return self.fail_class_initializer(class, error).await;
-        }
-
-        // Step 9: Mark the class as initialized, including classes without <clinit>.
-        class.complete_initialization()?;
-
-        // Auto-register concrete jdk.jfr.Event subclasses after <clinit> completes unless
-        // excluded or marked with @jdk.jfr.Registered(false).
+        // Auto-register concrete jdk.jfr.Event subclasses BEFORE executing user <clinit>
+        // (matching HotSpot's JfrEventClassTransformer, which prepends registration to <clinit>
+        // so static initializers calling `EventType.getEventType(Self.class)` succeed).
+        // Because `class` is already in the `Initializing` state on this thread (JVMS §5.5),
+        // `MetadataRepository.register`'s recursive `ensureInitialized` check returns immediately.
         if ristretto_classloader::jfr::should_auto_register_event_class(class)
             && let Ok(vm) = self.vm()
         {
@@ -1091,6 +1082,18 @@ impl Thread {
                     .await;
             }
         }
+
+        // Step 8: Execute <clinit>, if present.
+        if let Some(class_initializer) = class.class_initializer()
+            && let Err(error) = self
+                .execute(class, &class_initializer, &[] as &[Value])
+                .await
+        {
+            return self.fail_class_initializer(class, error).await;
+        }
+
+        // Step 9: Mark the class as initialized, including classes without <clinit>.
+        class.complete_initialization()?;
         Ok(())
     }
 

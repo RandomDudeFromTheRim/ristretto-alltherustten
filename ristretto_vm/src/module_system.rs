@@ -223,6 +223,13 @@ impl ModuleSystem {
             return true;
         }
 
+        // Open and automatic modules defined via Module.defineModule0(..., isOpen=true, ...)
+        // skip Module.initExports/initExportsAndOpens in OpenJDK 21 and implicitly export
+        // all of their packages to readable callers.
+        if self.is_module_open(source_module) {
+            return true;
+        }
+
         // Check static configuration
         if self
             .resolved_configuration

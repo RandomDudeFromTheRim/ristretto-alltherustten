@@ -20,9 +20,11 @@ mod fields;
 mod indy;
 mod intrinsics;
 mod invoke;
+mod mh_plan;
 mod monitor;
 
-pub(crate) use intrinsics::SyncIntrinsicDesc;
+pub(crate) use intrinsics::{SyncIntrinsicDesc, SyncTrampolineTarget};
+pub(crate) use mh_plan::MhPlan;
 
 use crate::Error::InternalError;
 use crate::{Result, Thread, VM};

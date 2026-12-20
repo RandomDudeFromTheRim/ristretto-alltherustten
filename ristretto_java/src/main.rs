@@ -211,6 +211,10 @@ async fn common_main_with_display(
 
     if let Ok(java_version) = env::var("JAVA_VERSION") {
         configuration_builder = configuration_builder.java_version(java_version);
+    } else if let Ok(java_home) = env::var("JAVA_HOME")
+        && !java_home.is_empty()
+    {
+        configuration_builder = configuration_builder.java_home(PathBuf::from(java_home));
     }
 
     let source_file = source::file(&cli);

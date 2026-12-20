@@ -1,4 +1,5 @@
 use super::exceptions::record_error;
+use super::mh_plan::try_compile_mh_plan_fast;
 use super::{
     arc_method_from_ptr, arc_owner_from_ptr, ctx_and_vm, decode_field_bits, encode_opt_value,
     field_type_to_fast_kind, guard_ffi, root_thin_lock, run_async_gc_safe_coop_then,
@@ -214,6 +215,24 @@ pub(super) extern "C" fn jit_fast_invokedynamic_slow(
                                 parameters,
                             });
                         }
+
+                        if let Some(callee_fn) = try_compile_mh_plan_fast(
+                            &vm,
+                            &thread,
+                            &gc,
+                            &target_method_handle,
+                            &param_types,
+                            ret_type.as_ref(),
+                            caller_unloadable,
+                        )
+                        .await?
+                        {
+                            return Ok(IndySlowOutcome::FastMhPlan {
+                                callee_fn,
+                                target_method_handle,
+                                parameters,
+                            });
+                        }
                     }
 
                     let result =
@@ -245,6 +264,19 @@ pub(super) extern "C" fn jit_fast_invokedynamic_slow(
                                     None,
                                 )
                                 .await
+                        }
+                        IndySlowOutcome::FastMhPlan {
+                            target_method_handle,
+                            parameters,
+                            ..
+                        } => {
+                            let result = invoke_method_handle_for_indy(
+                                &thread_fin,
+                                &target_method_handle,
+                                parameters,
+                            )
+                            .await?;
+                            Ok(Some(result))
                         }
                         IndySlowOutcome::ConstructFast {
                             target_class,
@@ -343,6 +375,14 @@ pub(super) extern "C" fn jit_fast_invokedynamic_slow(
                     });
                     ret as i64
                 }
+                Ok(IndySlowOutcome::FastMhPlan { callee_fn, .. }) => {
+                    populate_indy_direct(ic, ic_table, call_epoch, &callee_fn, false);
+                    let ret = with_fast_jit_stack(|| {
+                        // SAFETY: `jit_ctx` is live and synced in, and caller's ShadowFrame roots args.
+                        unsafe { callee_fn.call_raw(jit_ctx, &raw_args) }
+                    });
+                    ret as i64
+                }
                 Ok(IndySlowOutcome::Executed { result, ret_type }) => {
                     populate_indy_slow_only(ic, ic_table, call_epoch);
                     encode_opt_value(Some(result), ret_type.as_ref()) as i64
@@ -374,6 +414,11 @@ enum IndySlowOutcome {
         target_method: Arc<Method>,
         callee_fn: Arc<FastFunction>,
         has_receiver_null_check: bool,
+        parameters: Vec<Value>,
+    },
+    FastMhPlan {
+        callee_fn: Arc<FastFunction>,
+        target_method_handle: Value,
         parameters: Vec<Value>,
     },
     Executed {
@@ -541,7 +586,7 @@ fn try_extract_constant_value(
     }
 }
 
-fn is_holder_class(class_name: &str) -> bool {
+pub(super) fn is_holder_class(class_name: &str) -> bool {
     let normalized = class_name.replace('.', "/");
     matches!(
         normalized.as_str(),
@@ -553,7 +598,7 @@ fn is_holder_class(class_name: &str) -> bool {
     ) || normalized.starts_with("java/lang/invoke/LambdaForm$")
 }
 
-async fn resolve_member_descriptor(
+pub(super) async fn resolve_member_descriptor(
     thread: &Arc<Thread>,
     member_type_val: Option<Value>,
     member_desc_val: Option<Value>,

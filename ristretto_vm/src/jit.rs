@@ -3050,7 +3050,7 @@ impl Compiler {
                 "java/lang/Math" | "java/lang/StrictMath" | "java/lang/Float" | "java/lang/Double"
             );
         let trampoline_desc = Arc::new(crate::fast_jit::SyncIntrinsicDesc {
-            intrinsic,
+            target: crate::fast_jit::SyncTrampolineTarget::Intrinsic(intrinsic),
             arg_kinds: arg_kinds.clone().into_boxed_slice(),
             ret_type,
             may_touch_monitors,
@@ -3092,5 +3092,60 @@ impl Compiler {
             })
             .function
             .clone()
+    }
+
+    /// Compiles a lightweight Fast-JIT trampoline for a compiled `ConstantCallSite`
+    /// [`crate::fast_jit::MhPlan`] so `IndyIc::DIRECT_STATIC_FAST` can execute it synchronously
+    /// on the attached mutator thread.
+    #[cfg(any(
+        target_family = "wasm",
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )
+    ))]
+    pub(crate) fn compile_mh_plan_trampoline(
+        &self,
+        thread: &Thread,
+        arg_kinds: Vec<ristretto_jit::fast::FastValueKind>,
+        return_kind: ristretto_jit::fast::FastValueKind,
+        plan: Arc<crate::fast_jit::MhPlan>,
+    ) -> Option<Arc<ristretto_jit::fast::FastFunction>> {
+        if self.interpreted {
+            return None;
+        }
+        let trampoline_desc = Arc::new(crate::fast_jit::SyncIntrinsicDesc {
+            target: crate::fast_jit::SyncTrampolineTarget::MhPlan(plan),
+            arg_kinds: arg_kinds.clone().into_boxed_slice(),
+            ret_type: None,
+            may_touch_monitors: false,
+            pure_no_gc: false,
+        });
+        let trampoline_ptr = Arc::as_ptr(&trampoline_desc) as usize;
+        let symbols = crate::fast_jit::fast_helper_symbols();
+        let compile = || {
+            with_compile_stack(|| {
+                self.fast_compiler.compile_sync_intrinsic_trampoline(
+                    arg_kinds,
+                    return_kind,
+                    trampoline_ptr,
+                    trampoline_desc as Arc<dyn std::any::Any + Send + Sync>,
+                    &symbols,
+                )
+            })
+        };
+        let function = if let Some(gc_ctx) = thread.gc_context() {
+            gc_ctx.detach_while(compile)
+        } else {
+            compile()
+        }
+        .ok()?;
+        Some(Arc::new(function))
     }
 }

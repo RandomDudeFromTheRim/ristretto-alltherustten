@@ -1,4 +1,5 @@
 use super::exceptions::record_error;
+use super::mh_plan::{MhPlan, execute_mh_plan};
 use super::monitor::inflate_current_thread_thin_lock;
 use super::{ctx_and_vm, encode_opt_value, guard_ffi, run_async_gc_safe_coop, tlab_sync_in};
 use crate::intrinsic_methods::IntrinsicMethod;
@@ -9,11 +10,20 @@ use ristretto_jit::fast::{FastJitContext, FastShadowFrame, FastValueKind};
 use ristretto_types::Parameters;
 use std::sync::Arc;
 
+/// Target dispatched by a compiled Fast-JIT synchronous trampoline.
+#[derive(Debug)]
+pub(crate) enum SyncTrampolineTarget {
+    /// Standard synchronous (`Sync`, `SyncFast`, or `AsyncFast`) VM intrinsic.
+    Intrinsic(IntrinsicMethod),
+    /// Compiled synchronous execution plan for a frozen `ConstantCallSite` `MethodHandle` DAG.
+    MhPlan(Arc<MhPlan>),
+}
+
 /// Pinned descriptor for a Fast-JIT sync-intrinsic trampoline, retained inside the trampoline's
 /// `FastIcTable` for as long as the compiled `FastFunction` remains reachable.
 #[derive(Debug)]
 pub(crate) struct SyncIntrinsicDesc {
-    pub(crate) intrinsic: IntrinsicMethod,
+    pub(crate) target: SyncTrampolineTarget,
     pub(crate) arg_kinds: Box<[FastValueKind]>,
     pub(crate) ret_type: Option<FieldType>,
     /// True only for intrinsics that may observe or mutate JVM monitor ownership (e.g.
@@ -135,11 +145,18 @@ pub(super) extern "C" fn jit_fast_call_sync_intrinsic(
                 unsafe { std::slice::from_raw_parts(args_ptr, desc.arg_kinds.len()) }
             };
 
+            let intrinsic = match &desc.target {
+                SyncTrampolineTarget::MhPlan(plan) => {
+                    return execute_mh_plan(jit_ctx, vm_ctx, plan, raw_args);
+                }
+                SyncTrampolineTarget::Intrinsic(intrinsic) => *intrinsic,
+            };
+
             // Ultra-fast direct path for pure non-allocating leaf intrinsics (`currentTimeMillis`,
             // `nanoTime`, `Math.*`, `Float.*`, `Double.*`): skip TLAB flush, mark-word check, and
             // monitor inflation completely.
             if desc.pure_no_gc
-                && let IntrinsicMethod::SyncFast { try_fast, .. } = desc.intrinsic
+                && let IntrinsicMethod::SyncFast { try_fast, .. } = intrinsic
             {
                 let fast_res = if desc.arg_kinds.is_empty() {
                     Some(try_fast(vm_ctx.thread, &[]))
@@ -160,7 +177,7 @@ pub(super) extern "C" fn jit_fast_call_sync_intrinsic(
 
             // Zero-refcount borrowed fast path for `SyncFast` and `AsyncFast`.
             if let IntrinsicMethod::SyncFast { try_fast, .. }
-            | IntrinsicMethod::AsyncFast { try_fast, .. } = desc.intrinsic
+            | IntrinsicMethod::AsyncFast { try_fast, .. } = intrinsic
             {
                 let mut borrowed_buf = [BorrowedValue::Int(0); 8];
                 if let Some(n) =
@@ -189,7 +206,7 @@ pub(super) extern "C" fn jit_fast_call_sync_intrinsic(
 
             let params = build_owned_parameters(vm_ctx.gc, &desc.arg_kinds, raw_args);
 
-            let result = match desc.intrinsic {
+            let result = match intrinsic {
                 IntrinsicMethod::Sync(func) | IntrinsicMethod::SyncFast { fallback: func, .. } => {
                     let (sync_res, tlab_mutated) = vm_ctx.gc_ctx.with_lazy_jit_tlab_flush(
                         jit_ctx.tlab_cursor,

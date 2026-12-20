@@ -990,6 +990,7 @@ impl VM {
 
         let resolved = self.module_system.resolved_configuration_arc();
         let mut module_path_names: Vec<String> = Vec::new();
+        let mut module_path_values: Vec<(String, Value)> = Vec::new();
         for rm in resolved.modules() {
             if !matches!(
                 rm.reference().source(),
@@ -1009,6 +1010,7 @@ impl VM {
                 module_obj.set_value_unchecked("loader", app_loader.clone())?;
             }
             module_path_names.push(rm.name().to_string());
+            module_path_values.push((rm.name().to_string(), module_value));
         }
 
         // Register module references with BuiltinClassLoader so Class.forName(Module, String)
@@ -1081,6 +1083,29 @@ impl VM {
                             &[app_loader.clone(), mref],
                         )
                         .await?;
+                    }
+                }
+            }
+
+            if let Some(app_catalog) = self
+                .invoke(
+                    "jdk.internal.module.ServicesCatalog",
+                    "getServicesCatalog(Ljava/lang/ClassLoader;)Ljdk/internal/module/ServicesCatalog;",
+                    &[app_loader.clone()],
+                )
+                .await?
+                && !app_catalog.is_null()
+            {
+                for (name, module_val) in &module_path_values {
+                    if let Err(error) = self
+                        .invoke(
+                            "jdk.internal.module.ServicesCatalog",
+                            "register(Ljava/lang/Module;)V",
+                            &[app_catalog.clone(), module_val.clone()],
+                        )
+                        .await
+                    {
+                        warn!("Failed to register app services for module {name}: {error}");
                     }
                 }
             }
