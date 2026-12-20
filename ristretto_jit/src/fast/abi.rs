@@ -1439,6 +1439,10 @@ pub struct VarHandleFastEntry {
     pub accessor_fn_ptr: usize,
     /// If `true`, the call site has `void` return type and discards the accessor's return value.
     pub discard_return: bool,
+    /// If `true`, `VarHandle.exact == true` is permitted without re-checking (sound for
+    /// `VarHandle` subclasses like `VarHandleByteArrayAs*` whose `accessModeType` is completely
+    /// fixed by `recv_tid` and already verified by the initial call at this site).
+    pub allow_exact: bool,
     /// Optional raw `Arc<Class>` pointer (retained in `FastIcTable::owners`) for synchronous
     /// reference return-type cast checking when the call site expects a narrower reference type.
     pub ret_check_class_ptr: usize,
@@ -1486,9 +1490,13 @@ pub struct FastIcTable {
     /// Monotonically incremented by [`Self::reset_calls`] to fence off stale pre-invalidation
     /// call resolutions from populating [`CallIc`] slots after class redefinition.
     call_epoch: AtomicU64,
+    /// Fast lock-free flag indicating whether `megamorphic` contains any entries.
+    has_megamorphic: std::sync::atomic::AtomicBool,
     /// Synchronous dispatch cache for `CallIc::MEGAMORPHIC` sites mapping `(ic_addr, recv_tid) -> fn_ptr`.
     /// Cleared on [`Self::reset_calls`] under `call_epoch` fencing.
     megamorphic: RwLock<AHashMap<(usize, u32), usize>>,
+    /// Fast lock-free flag indicating whether `varhandles` contains any entries.
+    has_varhandles: std::sync::atomic::AtomicBool,
     /// Synchronous dispatch cache for polymorphic `VarHandle` sites mapping `ic_addr -> entry`.
     /// Cleared on [`Self::reset_calls`] under `call_epoch` fencing.
     varhandles: RwLock<AHashMap<usize, VarHandleFastEntry>>,
@@ -1600,7 +1608,9 @@ impl FastIcTable {
             t1_promote_ready: AtomicU32::new(0),
             safepoint_tier2_checked: AtomicU32::new(0),
             call_epoch: AtomicU64::new(0),
+            has_megamorphic: std::sync::atomic::AtomicBool::new(false),
             megamorphic: RwLock::new(AHashMap::default()),
+            has_varhandles: std::sync::atomic::AtomicBool::new(false),
             varhandles: RwLock::new(AHashMap::default()),
             owners: Mutex::new(Vec::new()),
         }
@@ -1846,6 +1856,15 @@ impl FastIcTable {
         !self.calls.is_empty() || !self.indys.is_empty()
     }
 
+    /// Atomically increments and returns the Tier-1 IC warm-up counter (used on native to
+    /// distinguish genuinely warm callers from 1-shot startup methods).
+    #[inline]
+    pub fn bump_t1_ic_hits(&self) -> u32 {
+        self.t1_invocations
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1)
+    }
+
     /// Atomically consumes and returns whether a `wasm32` Tier-1 function crossed
     /// [`Self::T1_PROMOTE_THRESHOLD`].
     #[inline]
@@ -1952,6 +1971,9 @@ impl FastIcTable {
     #[inline]
     #[must_use]
     pub fn lookup_megamorphic(&self, ic_addr: usize, recv_tid: u32) -> Option<usize> {
+        if !self.has_megamorphic.load(Ordering::Acquire) {
+            return None;
+        }
         let guard = self
             .megamorphic
             .read()
@@ -1986,6 +2008,7 @@ impl FastIcTable {
             }
             self.retain_owner(owner);
             guard.insert((ic_addr, recv_tid), fn_ptr);
+            self.has_megamorphic.store(true, Ordering::Release);
             guard
                 .iter()
                 .filter_map(|(&(addr, tid), &f)| (addr == ic_addr).then_some((tid, f)))
@@ -2206,12 +2229,14 @@ impl FastIcTable {
         if old_fn_ptr == 0 {
             return;
         }
-        let has_mega_match = {
+        let has_mega_match = if self.has_megamorphic.load(Ordering::Acquire) {
             let guard = self
                 .megamorphic
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             !guard.is_empty() && guard.values().any(|&f| f == old_fn_ptr)
+        } else {
+            false
         };
         for ic in &self.calls {
             let state = ic.state.load(Ordering::Acquire);
@@ -2266,27 +2291,38 @@ impl FastIcTable {
                 _ => {}
             }
         }
-        if let Some((new_fn_ptr, new_owner)) = replacement {
-            let mut vh_guard = self
-                .varhandles
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let mut updated = false;
-            for entry in vh_guard.values_mut() {
-                if entry.accessor_fn_ptr == old_fn_ptr {
-                    entry.accessor_fn_ptr = new_fn_ptr;
-                    updated = true;
+        if self.has_varhandles.load(Ordering::Acquire) {
+            let has_vh_match = {
+                let vh_read = self
+                    .varhandles
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                vh_read.values().any(|e| e.accessor_fn_ptr == old_fn_ptr)
+            };
+            if has_vh_match {
+                if let Some((new_fn_ptr, new_owner)) = replacement {
+                    let mut vh_guard = self
+                        .varhandles
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let mut updated = false;
+                    for entry in vh_guard.values_mut() {
+                        if entry.accessor_fn_ptr == old_fn_ptr {
+                            entry.accessor_fn_ptr = new_fn_ptr;
+                            updated = true;
+                        }
+                    }
+                    drop(vh_guard);
+                    if updated {
+                        self.retain_owner(Arc::clone(new_owner));
+                    }
+                } else {
+                    self.varhandles
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .retain(|_, entry| entry.accessor_fn_ptr != old_fn_ptr);
                 }
             }
-            drop(vh_guard);
-            if updated {
-                self.retain_owner(Arc::clone(new_owner));
-            }
-        } else {
-            self.varhandles
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .retain(|_, entry| entry.accessor_fn_ptr != old_fn_ptr);
         }
     }
 
@@ -2294,6 +2330,9 @@ impl FastIcTable {
     #[inline]
     #[must_use]
     pub fn lookup_varhandle(&self, ic_addr: usize) -> Option<VarHandleFastEntry> {
+        if !self.has_varhandles.load(Ordering::Acquire) {
+            return None;
+        }
         self.varhandles
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -2326,6 +2365,7 @@ impl FastIcTable {
             return false;
         }
         guard.insert(ic_addr, entry);
+        self.has_varhandles.store(true, Ordering::Release);
         true
     }
 
@@ -2348,14 +2388,18 @@ impl FastIcTable {
         self.t1_invocations.store(0, Ordering::Release);
         self.t1_promote_ready.store(0, Ordering::Release);
         self.call_epoch.fetch_add(1, Ordering::SeqCst);
-        self.megamorphic
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clear();
-        self.varhandles
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clear();
+        if self.has_megamorphic.swap(false, Ordering::AcqRel) {
+            self.megamorphic
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear();
+        }
+        if self.has_varhandles.swap(false, Ordering::AcqRel) {
+            self.varhandles
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear();
+        }
         for ic in &self.calls {
             ic.reset();
         }
@@ -2382,7 +2426,7 @@ impl FastIcTable {
                 }
             }
         }
-        {
+        if self.has_megamorphic.load(Ordering::Acquire) {
             let mega = self
                 .megamorphic
                 .read()
@@ -2393,7 +2437,7 @@ impl FastIcTable {
                 }
             }
         }
-        {
+        if self.has_varhandles.load(Ordering::Acquire) {
             let vhs = self
                 .varhandles
                 .read()

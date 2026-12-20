@@ -91,11 +91,16 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                 // SAFETY: receiver is non-null and rooted by the caller's ShadowFrame.
                 let recv_tid = unsafe { (*(raw_recv as usize as *const ObjectHeader)).type_id };
                 if recv_tid == vh.recv_tid {
-                    // SAFETY: `vh.exact_byte_offset` is the verified byte offset of `VarHandle.exact`.
-                    let is_exact = unsafe {
-                        *((raw_recv as usize as *const u8).add(vh.exact_byte_offset as usize))
+                    let exact_ok = if vh.allow_exact {
+                        true
+                    } else {
+                        // SAFETY: `vh.exact_byte_offset` is the verified byte offset of `VarHandle.exact`.
+                        let is_exact = unsafe {
+                            *((raw_recv as usize as *const u8).add(vh.exact_byte_offset as usize))
+                        };
+                        is_exact == 0
                     };
-                    if is_exact == 0 {
+                    if exact_ok {
                         if crate::perf_profile::is_enabled() {
                             crate::perf_profile::record_invoke_mega_hit();
                         }
@@ -673,7 +678,14 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                                 None
                             };
                         if let Some(target) = ic_target {
+                            let fn_ptr = callee_fn.entry_point_addr();
                             let populated = ic_table.try_populate_call(ic, call_epoch, target);
+                            if populated
+                                && root_caller_method_ptr != 0
+                                && let Some(compiler) = vm_ctx.vm.compiler()
+                            {
+                                compiler.record_call_target_caller(fn_ptr, root_caller_method_ptr);
+                            }
                             if (!devirtualizable || ic.is_guarded_miss())
                                 && recv_tid != 0
                                 && matches!(
@@ -696,13 +708,20 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                             && matches!(invoke_kind, InvokeKind::Virtual | InvokeKind::Interface)
                             && ic.state.load(Ordering::Acquire) == CallIc::MEGAMORPHIC
                         {
-                            let _ = ic_table.insert_megamorphic(
+                            let fn_ptr = callee_fn.entry_point_addr();
+                            let inserted = ic_table.insert_megamorphic(
                                 call_epoch,
                                 ic,
                                 recv_tid,
-                                callee_fn.entry_point_addr(),
+                                fn_ptr,
                                 callee_fn.clone(),
                             );
+                            if inserted
+                                && root_caller_method_ptr != 0
+                                && let Some(compiler) = vm_ctx.vm.compiler()
+                            {
+                                compiler.record_call_target_caller(fn_ptr, root_caller_method_ptr);
+                            }
                             notify_call_ic_population(
                                 vm_ctx.vm,
                                 ic_table,
@@ -733,13 +752,20 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                     if let Some((vh_entry, vh_fn, vh_ret_cls)) = promoted_varhandle
                         && !ic_ptr.is_null()
                     {
-                        let _ = ic_table.insert_varhandle(
+                        let vh_addr = vh_entry.accessor_fn_ptr;
+                        let inserted = ic_table.insert_varhandle(
                             call_epoch,
                             ic_ptr as usize,
                             vh_entry,
                             vh_fn,
                             vh_ret_cls.map(|c| c as Arc<dyn std::any::Any + Send + Sync>),
                         );
+                        if inserted
+                            && root_caller_method_ptr != 0
+                            && let Some(compiler) = vm_ctx.vm.compiler()
+                        {
+                            compiler.record_call_target_caller(vh_addr, root_caller_method_ptr);
+                        }
                     }
                     if let Some(ic) = ic_opt {
                         if let Some(callee_fn) = promoted_callee {
@@ -763,6 +789,13 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                                 };
                             if let Some(target) = ic_target {
                                 let populated = ic_table.try_populate_call(ic, call_epoch, target);
+                                if populated
+                                    && root_caller_method_ptr != 0
+                                    && let Some(compiler) = vm_ctx.vm.compiler()
+                                {
+                                    compiler
+                                        .record_call_target_caller(fn_ptr, root_caller_method_ptr);
+                                }
                                 if (!devirtualizable || ic.is_guarded_miss())
                                     && recv_tid != 0
                                     && matches!(
@@ -788,9 +821,16 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                                 )
                                 && ic.state.load(Ordering::Acquire) == CallIc::MEGAMORPHIC
                             {
-                                let _ = ic_table.insert_megamorphic(
+                                let inserted = ic_table.insert_megamorphic(
                                     call_epoch, ic, recv_tid, fn_ptr, callee_fn,
                                 );
+                                if inserted
+                                    && root_caller_method_ptr != 0
+                                    && let Some(compiler) = vm_ctx.vm.compiler()
+                                {
+                                    compiler
+                                        .record_call_target_caller(fn_ptr, root_caller_method_ptr);
+                                }
                                 notify_call_ic_population(
                                     vm_ctx.vm,
                                     ic_table,
@@ -819,7 +859,7 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
 #[inline]
 fn notify_call_ic_population(
     vm: &crate::VM,
-    _ic_table: &FastIcTable,
+    ic_table: &FastIcTable,
     ic: &CallIc,
     populated: bool,
     root_caller_class_ptr: usize,
@@ -869,7 +909,10 @@ fn notify_call_ic_population(
                 // crosses `FastIcTable::T1_PROMOTE_THRESHOLD` invocations (or is sampled at a
                 // safepoint), preventing cold 1-shot methods from burning synchronous T2 compiles.
                 compiler.register_reopt_candidate(&root_owner.class, &root_method);
-            } else {
+            } else if !vm.configuration().batch_compilation()
+                || ristretto_jit::fast::FastCompiler::has_loop(root_method.definition())
+                || ic_table.bump_t1_ic_hits() >= 3
+            {
                 compiler.maybe_enqueue_tier2_from_ic(vm, &root_owner.class, &root_method);
             }
         }
@@ -959,7 +1002,7 @@ async fn try_resolve_varhandle_fast_entry(
     let mode_ordinal = varhandle_mode_ordinal(method_name)?;
     let compiler = vm.compiler()?;
 
-    let (vh_class, vform, exact_byte_offset) = {
+    let (vh_class, vform, exact_byte_offset, is_exact, fixed_type_by_class) = {
         let vh_ref = recv.as_object_ref().ok()?;
         let vh_class = vh_ref.class().clone();
         let cname = vh_class.name();
@@ -974,7 +1017,9 @@ async fn try_resolve_varhandle_fast_entry(
         if mode_ordinal == 1 && cname.ends_with("$Array") {
             return None;
         }
-        if vh_ref.value("exact").ok()?.as_bool().ok()? {
+        let is_exact = vh_ref.value("exact").ok()?.as_bool().ok()?;
+        let fixed_type_by_class = cname.starts_with("java/lang/invoke/VarHandleByteArrayAs");
+        if is_exact && !fixed_type_by_class {
             return None;
         }
         let vform = vh_ref.value("vform").ok()?;
@@ -985,7 +1030,7 @@ async fn try_resolve_varhandle_fast_entry(
         let (decl_cls, exact_field) = vh_class.resolve_field("exact", None).ok().flatten()?;
         let slot = decl_cls.field_storage_slot(&exact_field).ok()?;
         let (exact_byte_offset, _) = decl_cls.field_byte_offset(slot).ok()?;
-        (vh_class, vform, exact_byte_offset)
+        (vh_class, vform, exact_byte_offset, is_exact, fixed_type_by_class)
     };
 
     let member = thread
@@ -1061,6 +1106,17 @@ async fn try_resolve_varhandle_fast_entry(
         }
     }
 
+    let exact_descriptor_match = acc_params
+        .iter()
+        .skip(1)
+        .zip(site_params.iter())
+        .all(|(acc_ft, site_ft)| acc_ft == site_ft)
+        && acc_ret == site_ret;
+    let allow_exact = fixed_type_by_class && exact_descriptor_match;
+    if is_exact && !allow_exact {
+        return None;
+    }
+
     let (discard_return, ret_check_class) = match (&site_ret, &acc_ret) {
         (None, _) => (true, None),
         (Some(s), Some(a)) if s == a => (false, None),
@@ -1107,6 +1163,7 @@ async fn try_resolve_varhandle_fast_entry(
         exact_byte_offset,
         accessor_fn_ptr: callee_fn.entry_point_addr(),
         discard_return,
+        allow_exact,
         ret_check_class_ptr,
     };
     Some((entry, callee_fn, ret_check_class))

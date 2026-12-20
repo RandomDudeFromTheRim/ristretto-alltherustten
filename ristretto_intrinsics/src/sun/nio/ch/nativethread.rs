@@ -99,16 +99,27 @@ pub async fn current_windows<T: Thread + 'static>(
 }
 
 #[cfg(windows)]
-#[intrinsic_method("sun/nio/ch/NativeThread.currentNativeThread()J", Equal(JAVA_21))]
-pub async fn current_native_thread<T: Thread + 'static>(
+pub fn current_native_thread_fast<T: Thread + 'static>(
+    thread: &Arc<T>,
+    _args: &[ristretto_classloader::BorrowedValue<'_>],
+) -> Result<Option<ristretto_classloader::BorrowedReturn>> {
+    let id = thread_id(&**thread)?;
+    let vm = thread.vm()?;
+    let _ = signals(&*vm)?.state(id)?;
+    Ok(Some(ristretto_classloader::BorrowedReturn::Long(id)))
+}
+
+#[cfg(windows)]
+#[intrinsic_method(
+    "sun/nio/ch/NativeThread.currentNativeThread()J",
+    Equal(JAVA_21),
+    fast_sync = current_native_thread_fast
+)]
+pub fn current_native_thread<T: Thread + 'static>(
     thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    if registering_file_thread(&*thread).await? {
-        current(&*thread)
-    } else {
-        Ok(Some(Value::Long(0)))
-    }
+    current(&*thread)
 }
 
 #[cfg(windows)]

@@ -237,9 +237,38 @@ pub fn unaligned_access_0<T: Thread + 'static>(
     Ok(Some(Value::from(false)))
 }
 
+/// Zero-async fast path for `Unsafe.unpark(Object)V`.
+pub fn unpark_fast<T: Thread + 'static>(
+    thread: &Arc<T>,
+    args: &[BorrowedValue<'_>],
+) -> Result<Option<BorrowedReturn>> {
+    // args = [this (Unsafe), target (Object)]
+    let Some(BorrowedValue::Object(target_opt)) = args.get(1) else {
+        return Ok(None);
+    };
+    let Some(target_obj) = target_opt else {
+        return Ok(Some(BorrowedReturn::Void));
+    };
+    let Some(thread_id) = target_obj.read_i64_field("eetop") else {
+        return Ok(Some(BorrowedReturn::Void));
+    };
+    if thread_id <= 0 {
+        return Ok(Some(BorrowedReturn::Void));
+    }
+    let vm = thread.vm()?;
+    let Some(handles) = vm.thread_handles().try_read_sync() else {
+        return Ok(None);
+    };
+    if let Some(thread_handle) = handles.get(&(thread_id as u64)) {
+        thread_handle.thread.unpark();
+    }
+    Ok(Some(BorrowedReturn::Void))
+}
+
 #[intrinsic_method(
     "jdk/internal/misc/Unsafe.unpark(Ljava/lang/Object;)V",
-    GreaterThanOrEqual(JAVA_11)
+    GreaterThanOrEqual(JAVA_11),
+    fast_sync = unpark_fast
 )]
 pub async fn unpark<T: Thread + 'static>(
     thread: Arc<T>,

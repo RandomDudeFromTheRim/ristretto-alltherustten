@@ -1902,10 +1902,9 @@ extern "C" fn jit_fast_safepoint_poll(ctx: *mut FastJitContext) {
                             &*(sf.ic_table_ptr as *const ristretto_jit::fast::FastIcTable)
                         };
                         let mega_ready = ic_table.take_mega_profile_ready();
-                        let wasm_pic_ready = cfg!(target_family = "wasm")
-                            && ic_table.has_populated_pic_sites()
+                        let pic_ready = ic_table.has_populated_pic_sites()
                             && ic_table.try_claim_safepoint_tier2_check();
-                        if mega_ready || wasm_pic_ready {
+                        if mega_ready || pic_ready {
                             // SAFETY: `class_ptr` and `method_ptr` are retained in `ic_table.owners`.
                             let owner = unsafe { arc_owner_from_ptr(sf.class_ptr as *const u8) };
                             // SAFETY: retained in `ic_table.owners`.

@@ -756,6 +756,23 @@ pub struct Compiler {
         )
     ))]
     shut_down: std::sync::atomic::AtomicBool,
+    /// Reverse index mapping a compiled callee's `entry_point_addr` to the `caller_method_key`s
+    /// whose `FastIcTable` installed that address, enabling lock-free O(callers) Tier-2 patching
+    /// instead of scanning every compiled function in `fast_cache` under `retired_fast_functions`.
+    #[cfg(any(
+        target_family = "wasm",
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )
+    ))]
+    call_target_callers: DashMap<usize, Vec<usize>>,
     /// Per-method deoptimization trap counts for infinite-deopt-loop protection.
     #[cfg(any(
         target_family = "wasm",
@@ -897,6 +914,7 @@ impl Compiler {
                 reopt_poll_ticks: std::sync::atomic::AtomicU32::new(0),
                 tier2_tx: std::sync::Mutex::new(None),
                 shut_down: std::sync::atomic::AtomicBool::new(false),
+                call_target_callers: DashMap::new(),
                 deopt_counts: DashMap::new(),
                 batch_compilation_enabled: batch_compilation,
                 interpreted,
@@ -956,6 +974,7 @@ impl Compiler {
             reopt_candidate_methods: DashMap::new(),
             reopt_poll_ticks: std::sync::atomic::AtomicU32::new(0),
             shut_down: std::sync::atomic::AtomicBool::new(false),
+            call_target_callers: DashMap::new(),
             deopt_counts: DashMap::new(),
             batch_compilation_enabled: batch_compilation,
             interpreted,
@@ -1042,6 +1061,7 @@ impl Compiler {
             self.tier2_in_flight.clear();
             self.reprofiled_mega.clear();
             self.reopt_candidate_methods.clear();
+            self.call_target_callers.clear();
             self.cha
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1140,6 +1160,12 @@ impl Compiler {
                 self.osr_bci_index.remove(&(method_ptr, osr_bci));
             }
             let dropped_methods: ahash::AHashSet<usize> = evict_drop.into_iter().collect();
+            if !dropped_methods.is_empty() {
+                self.call_target_callers.retain(|_, callers| {
+                    callers.retain(|k| !dropped_methods.contains(k));
+                    !callers.is_empty()
+                });
+            }
             self.observed_call_receivers.retain(|(method_ptr, _), arr| {
                 !dropped_methods.contains(method_ptr)
                     && (arr[0] == u32::MAX
@@ -2100,50 +2126,139 @@ impl Compiler {
                     return;
                 }
                 if slot.is_none() {
-                    let (tx, rx) = std::sync::mpsc::sync_channel::<Tier2Job>(512);
-                    let _ = std::thread::Builder::new()
-                        .name("ristretto-jit-t2".to_owned())
-                        .stack_size(8 * 1024 * 1024)
-                        .spawn(move || {
-                            while let Ok(job) = rx.recv() {
-                                let (Some(compiler), Some(gc), Some(jvmti)) = (
-                                    job.compiler.upgrade(),
-                                    job.gc.upgrade(),
-                                    job.jvmti.upgrade(),
-                                ) else {
-                                    continue;
-                                };
-                                if compiler
-                                    .shut_down
-                                    .load(std::sync::atomic::Ordering::Acquire)
-                                    || jvmti.is_active()
-                                {
-                                    continue;
+                    let (tx, rx) = std::sync::mpsc::sync_channel::<Tier2Job>(2048);
+                    let shared_rx = Arc::new(std::sync::Mutex::new(rx));
+                    let worker_count = std::thread::available_parallelism()
+                        .map_or(2, |n| (n.get() / 4).clamp(2, 4));
+                    for idx in 0..worker_count {
+                        let rx_clone = Arc::clone(&shared_rx);
+                        let _ = std::thread::Builder::new()
+                            .name(format!("ristretto-jit-t2-{idx}"))
+                            .stack_size(8 * 1024 * 1024)
+                            .spawn(move || {
+                                loop {
+                                    let job = {
+                                        let guard = rx_clone
+                                            .lock()
+                                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                        guard.recv()
+                                    };
+                                    let Ok(job) = job else {
+                                        break;
+                                    };
+                                    let (Some(compiler), Some(gc), Some(jvmti)) = (
+                                        job.compiler.upgrade(),
+                                        job.gc.upgrade(),
+                                        job.jvmti.upgrade(),
+                                    ) else {
+                                        continue;
+                                    };
+                                    if compiler
+                                        .shut_down
+                                        .load(std::sync::atomic::Ordering::Acquire)
+                                        || jvmti.is_active()
+                                    {
+                                        continue;
+                                    }
+                                    let ctx = InlineContext {
+                                        compiler: Some(&compiler),
+                                        gc: &gc,
+                                        method_registry: &job.method_registry,
+                                        reg_vm_cache: &job.reg_vm_cache,
+                                        verify_mode: job.verify_mode,
+                                        finalization_enabled: job.finalization_enabled,
+                                        can_redefine_classes: jvmti.is_active(),
+                                    };
+                                    compiler.compile_tier2_sync(
+                                        ctx,
+                                        &job.class,
+                                        &job.method,
+                                        &job.old_fn,
+                                        job.generation,
+                                    );
                                 }
-                                let ctx = InlineContext {
-                                    compiler: Some(&compiler),
-                                    gc: &gc,
-                                    method_registry: &job.method_registry,
-                                    reg_vm_cache: &job.reg_vm_cache,
-                                    verify_mode: job.verify_mode,
-                                    finalization_enabled: job.finalization_enabled,
-                                    can_redefine_classes: jvmti.is_active(),
-                                };
-                                compiler.compile_tier2_sync(
-                                    ctx,
-                                    &job.class,
-                                    &job.method,
-                                    &job.old_fn,
-                                    job.generation,
-                                );
-                            }
-                        });
+                            });
+                    }
                     *slot = Some(tx);
                 }
                 slot.clone()
             };
             if tx.is_none_or(|sender| sender.try_send(job).is_err()) {
                 self.tier2_in_flight.remove(&key);
+            }
+        }
+    }
+
+    /// Records that compiled caller `caller_method_key` installed `callee_addr` into its IC table.
+    #[cfg(any(
+        target_family = "wasm",
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )
+    ))]
+    #[inline]
+    pub(crate) fn record_call_target_caller(&self, callee_addr: usize, caller_method_key: usize) {
+        if callee_addr == 0 || caller_method_key == 0 {
+            return;
+        }
+        let mut entry = self.call_target_callers.entry(callee_addr).or_default();
+        let callers = entry.value_mut();
+        if !callers.contains(&caller_method_key) {
+            callers.push(caller_method_key);
+        }
+    }
+
+    /// Lock-free O(callers) IC patching for Tier-2 performance upgrades: redirects only the
+    /// callers recorded as referencing `old_addr` (plus `osr_cache`) to `new_fn` without holding
+    /// `retired_fast_functions`. `old_fn` remains valid in `retired_fast_functions` for any
+    /// concurrent caller that has not yet been redirected.
+    #[cfg(any(
+        target_family = "wasm",
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )
+    ))]
+    fn patch_upgraded_target_callers(
+        &self,
+        old_addr: usize,
+        new_fn: &Arc<ristretto_jit::fast::FastFunction>,
+    ) {
+        let new_addr = new_fn.entry_point_addr();
+        if old_addr == 0 || new_addr == 0 || old_addr == new_addr {
+            return;
+        }
+        let cloned_fn = Arc::clone(new_fn);
+        let new_owner: Arc<dyn std::any::Any + Send + Sync> = cloned_fn;
+        if let Some((_, callers)) = self.call_target_callers.remove(&old_addr) {
+            for caller_key in callers {
+                if let Some(entry) = self.fast_cache.get(&caller_key)
+                    && let Some(func) = &entry.value().function
+                {
+                    func.ic_table()
+                        .replace_target_addr(old_addr, new_addr, &new_owner);
+                    drop(entry);
+                    self.record_call_target_caller(new_addr, caller_key);
+                }
+            }
+        }
+        for entry in &self.osr_cache {
+            if let Some(func) = &entry.value().function {
+                func.ic_table()
+                    .replace_target_addr(old_addr, new_addr, &new_owner);
             }
         }
     }
@@ -2198,6 +2313,7 @@ impl Compiler {
                 }
             }
         } else {
+            self.call_target_callers.remove(&old_addr);
             for (_, _, _, existing) in retired.iter() {
                 existing.ic_table().invalidate_target_addr(old_addr);
             }
@@ -2376,10 +2492,24 @@ impl Compiler {
                 function: Some(Arc::clone(&tier2_fn)),
             },
         );
-        if let Some(prev_entry) = prev {
-            self.retire_replaced_entry(&mut retired, key, prev_entry, false, Some(&tier2_fn));
-        }
+        let old_addr = if let Some(prev_entry) = prev
+            && let Some(prev_fn) = prev_entry.function
+        {
+            let addr = prev_fn.entry_point_addr();
+            retired.push((
+                key,
+                prev_entry.declaring_class_ptr,
+                prev_entry.inlined_class_ptrs,
+                prev_fn,
+            ));
+            addr
+        } else {
+            0
+        };
         drop(retired);
+        if old_addr != 0 {
+            self.patch_upgraded_target_callers(old_addr, &tier2_fn);
+        }
     }
 
     /// Compiles and caches an On-Stack Replacement (OSR) loop-header entry point for `(method,
@@ -2740,10 +2870,7 @@ impl Compiler {
         // Eagerly compile `VectorSupport` intrinsics so 128-bit Cranelift SIMD kicks in immediately.
         let has_loop = ristretto_jit::fast::FastCompiler::has_loop(method.definition());
         let eager = name == "jdk/internal/vm/vector/VectorSupport"
-            || (!is_jdk
-                && method_name != "<clinit>"
-                && (!self.batch_compilation_enabled
-                    || (has_loop && !cfg!(target_family = "wasm"))));
+            || (!is_jdk && method_name != "<clinit>" && !self.batch_compilation_enabled);
         if !eager {
             let code_len = method.code().len();
             let threshold = if cfg!(target_family = "wasm") {
@@ -2762,6 +2889,10 @@ impl Compiler {
                 }
             } else if is_jdk {
                 if has_loop { 32 } else { 128 }
+            } else if has_loop {
+                4
+            } else if method_name == "<init>" {
+                24
             } else {
                 16
             };
@@ -3066,7 +3197,7 @@ impl Compiler {
                     "currentThread" | "currentCarrierThread" | "onSpinWait"
                 ))
             || (matches!(cname, "jdk/internal/misc/Unsafe" | "sun/misc/Unsafe")
-                && (matches!(mname, "fullFence" | "loadFence" | "storeFence")
+                && (matches!(mname, "fullFence" | "loadFence" | "storeFence" | "unpark")
                     || mname.starts_with("getBoolean")
                     || mname.starts_with("getByte")
                     || mname.starts_with("getChar")
@@ -3105,6 +3236,7 @@ impl Compiler {
                         | "getClassAccessFlagsRaw0"
                         | "getSuperclass"
                 ))
+            || (cname == "sun/nio/ch/NativeThread" && mname == "currentNativeThread")
             || matches!(
                 cname,
                 "java/lang/Math" | "java/lang/StrictMath" | "java/lang/Float" | "java/lang/Double"

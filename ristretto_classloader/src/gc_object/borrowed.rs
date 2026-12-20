@@ -232,6 +232,34 @@ impl<'a> BorrowedObject<'a> {
         unsafe { flat_header_class_ref(self.collector, self.header) }
     }
 
+    /// Synchronously reads a `long` (`i64`) instance field by name from this flat heap object
+    /// using Acquire/volatile ordering. Returns `None` if the object is an array, the field does
+    /// not exist, or it is not a `long`.
+    #[inline]
+    #[must_use]
+    pub fn read_i64_field(self, field_name: &str) -> Option<i64> {
+        let class = self.class_ref()?;
+        let slot = class.field_offset(field_name).ok()?;
+        let (byte_offset, kind) = class.field_byte_offset(slot).ok()?;
+        if kind != crate::FlatFieldKind::Long {
+            return None;
+        }
+        // SAFETY: `self.header` is live, rooted, and an instance of `class`.
+        match unsafe {
+            super::flat_read_field_raw(
+                self.collector,
+                self.header,
+                byte_offset,
+                kind,
+                true,
+                false,
+            )
+        } {
+            crate::RawFieldValue::Long(v) => Some(v),
+            _ => None,
+        }
+    }
+
     /// Attempts a fast synchronous shallow clone directly inside the current thread's TLAB.
     ///
     /// Returns `None` when the object exceeds `MAX_IMMIX_OBJECT_SIZE`, requires `IS_REFERENCE_BIT`,
