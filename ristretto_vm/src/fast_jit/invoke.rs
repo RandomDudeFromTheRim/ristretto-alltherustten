@@ -289,7 +289,10 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                                 _ => None,
                             })
                             .is_some_and(|c| c.is_unloadable());
-                    let cache_target_in_ic = caller_class.is_unloadable()
+                    let virtual_with_tid =
+                        matches!(invoke_kind, InvokeKind::Virtual | InvokeKind::Interface)
+                            && recv_tid != 0;
+                    let allow_unguarded_cache = caller_class.is_unloadable()
                         || (!target_class.is_unloadable() && !recv_unloadable);
 
                     let static_devirt = invoke_kind == InvokeKind::Virtual
@@ -340,7 +343,8 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                                     && Arc::ptr_eq(&u.method, &target_method)
                             })
                         });
-                    let devirtualizable = static_devirt || cha_devirt;
+                    let devirtualizable = allow_unguarded_cache && (static_devirt || cha_devirt);
+                    let cache_target_in_ic = allow_unguarded_cache || virtual_with_tid;
                     let ic_is_guarded_miss = ic_opt.is_some_and(CallIc::is_guarded_miss);
 
                     if recv_tid != 0

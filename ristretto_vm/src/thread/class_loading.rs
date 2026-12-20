@@ -1084,12 +1084,21 @@ impl Thread {
         }
 
         // Step 8: Execute <clinit>, if present.
-        if let Some(class_initializer) = class.class_initializer()
-            && let Err(error) = self
+        if let Some(class_initializer) = class.class_initializer() {
+            let clinit_threshold = clinit_profile_threshold_ms();
+            let started = clinit_threshold.map(|_| std::time::Instant::now());
+            if let Err(error) = self
                 .execute(class, &class_initializer, &[] as &[Value])
                 .await
-        {
-            return self.fail_class_initializer(class, error).await;
+            {
+                return self.fail_class_initializer(class, error).await;
+            }
+            if let (Some(threshold_ms), Some(t0)) = (clinit_threshold, started) {
+                let elapsed_ms = t0.elapsed().as_millis();
+                if elapsed_ms >= threshold_ms {
+                    record_clinit_profile(class.name(), elapsed_ms);
+                }
+            }
         }
 
         // Step 9: Mark the class as initialized, including classes without <clinit>.
@@ -1237,6 +1246,37 @@ fn strip_windows_verbatim_prefix(path: &str) -> String {
         stripped.to_owned()
     } else {
         path.to_owned()
+    }
+}
+
+fn clinit_profile_threshold_ms() -> Option<u128> {
+    static THRESHOLD: std::sync::OnceLock<Option<u128>> = std::sync::OnceLock::new();
+    *THRESHOLD.get_or_init(|| {
+        std::env::var("RISTRETTO_CLINIT_PROFILE_MS")
+            .ok()
+            .and_then(|v| v.parse::<u128>().ok())
+    })
+}
+
+fn record_clinit_profile(class_name: &str, elapsed_ms: u128) {
+    use std::io::Write as _;
+    static FILE: std::sync::OnceLock<Option<Mutex<std::fs::File>>> = std::sync::OnceLock::new();
+    let file_opt = FILE.get_or_init(|| {
+        std::env::var("RISTRETTO_PROFILE_FILE")
+            .ok()
+            .and_then(|path| {
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(path)
+                    .ok()
+            })
+            .map(Mutex::new)
+    });
+    if let Some(mutex) = file_opt
+        && let Ok(mut f) = mutex.lock()
+    {
+        let _ = writeln!(f, "[CLINIT] {elapsed_ms}ms {class_name}");
     }
 }
 

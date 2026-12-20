@@ -142,6 +142,25 @@ pub async fn get_class<T: Thread + 'static>(
     Ok(Some(class))
 }
 
+/// Mixes a sequential 64-bit `ObjectId` into a well-distributed non-negative 31-bit
+/// Java identity hash code using the SplitMix64 avalanche finalizer.
+///
+/// Raw `ObjectId`s are allocated sequentially (`1, 2, 3, ...`), which causes severe hash
+/// collisions in `HashMap`s / `Reference2ObjectMap`s keyed by identity-hashed objects or
+/// enums (e.g. Minecraft's `StateDefinition` property maps). Mixing spreads sequential IDs
+/// uniformly across all 31 bits while remaining deterministic and stable for the object's
+/// lifetime.
+#[inline]
+#[expect(clippy::cast_possible_truncation)]
+pub(crate) fn mix_identity_hash(id: u64) -> i32 {
+    let mut h = id.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    h = (h ^ (h >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h = (h ^ (h >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^= h >> 31;
+    let hash = ((h ^ (h >> 32)) as u32) & 0x7fff_ffff;
+    zerocopy::transmute!(hash)
+}
+
 /// Zero-refcount fast path for `java/lang/Object.hashCode()I`.
 ///
 /// # Errors
@@ -153,11 +172,8 @@ pub fn hash_code_fast<T: Thread + 'static>(
     let [BorrowedValue::Object(Some(reference))] = args else {
         return Ok(None);
     };
-    let hash_code = u64::from_ne_bytes(reference.identity().to_i64().to_ne_bytes());
-    #[expect(clippy::cast_possible_truncation)]
-    let hash_code = (hash_code ^ (hash_code >> 32)) as u32;
-    let hash_code: i32 = zerocopy::transmute!(hash_code);
-    Ok(Some(BorrowedReturn::Int(hash_code)))
+    let id = u64::from_ne_bytes(reference.identity().to_i64().to_ne_bytes());
+    Ok(Some(BorrowedReturn::Int(mix_identity_hash(id))))
 }
 
 #[intrinsic_method("java/lang/Object.hashCode()I", Any, fast_sync = hash_code_fast)]
@@ -168,12 +184,8 @@ pub fn hash_code<T: Thread + 'static>(
     let Some(reference) = parameters.pop_reference()? else {
         return Err(InternalError("no object reference defined".to_string()));
     };
-    let hash_code = u64::from_ne_bytes(reference.identity().to_i64().to_ne_bytes());
-    #[expect(clippy::cast_possible_truncation)]
-    let hash_code = (hash_code ^ (hash_code >> 32)) as u32;
-    let hash_code: i32 = zerocopy::transmute!(hash_code);
-
-    Ok(Some(Value::Int(hash_code)))
+    let id = u64::from_ne_bytes(reference.identity().to_i64().to_ne_bytes());
+    Ok(Some(Value::Int(mix_identity_hash(id))))
 }
 
 #[intrinsic_method("java/lang/Object.notify()V", Any)]
@@ -419,5 +431,46 @@ mod tests {
         let result = register_natives(thread, Parameters::default())?;
         assert_eq!(result, None);
         Ok(())
+    }
+
+    #[test]
+    fn test_mix_identity_hash_avalanche_and_stability() {
+        use std::collections::HashSet;
+
+        // Stability & non-negativity
+        for id in 1u64..=1024 {
+            let h1 = mix_identity_hash(id);
+            let h2 = mix_identity_hash(id);
+            assert_eq!(h1, h2);
+            assert!(h1 >= 0);
+        }
+
+        // Simulate StateDefinition-style XOR-sum over 4 sequential properties x 3 sequential enum
+        // values x 16 ints (1,296 combinations). Raw sequential IDs collapse to ~105 buckets;
+        // mixed IDs must spread across >1,250 distinct hashes.
+        let props: [i32; 5] = [100, 101, 102, 103, 104].map(mix_identity_hash);
+        let sides: [i32; 3] = [200, 201, 202].map(mix_identity_hash);
+        let mut distinct = HashSet::with_capacity(1296);
+        for &n in &sides {
+            for &e in &sides {
+                for &s in &sides {
+                    for &w in &sides {
+                        for p in 0..16i32 {
+                            let h = (props[0] ^ n)
+                                .wrapping_add(props[1] ^ e)
+                                .wrapping_add(props[2] ^ s)
+                                .wrapping_add(props[3] ^ w)
+                                .wrapping_add(props[4] ^ p);
+                            distinct.insert(h);
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            distinct.len() > 1250,
+            "expected >1250 distinct hashes, got {}",
+            distinct.len()
+        );
     }
 }

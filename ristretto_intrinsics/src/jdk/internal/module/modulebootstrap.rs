@@ -1758,10 +1758,8 @@ fn identity_hash_code(value: &Value) -> Result<i32> {
             "identity hash requires an object".into(),
         ));
     };
-    let hash_code = u64::from_ne_bytes(reference.as_handle_i64().to_ne_bytes());
-    #[expect(clippy::cast_possible_truncation)]
-    let hash_code = (hash_code ^ (hash_code >> 32)) as u32;
-    Ok(zerocopy::transmute!(hash_code))
+    let id = u64::from_ne_bytes(reference.identity().to_i64().to_ne_bytes());
+    Ok(crate::java::lang::object::mix_identity_hash(id))
 }
 
 fn spread_hash(hash: i32) -> i32 {

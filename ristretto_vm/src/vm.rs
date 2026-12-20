@@ -666,6 +666,67 @@ impl VM {
         &self.thread_handles
     }
 
+    /// Captures a human-readable diagnostic snapshot of all live Java threads and their current
+    /// stack frames (used only when opt-in diagnostic thread dumping is enabled).
+    pub async fn dump_threads_diagnostic(&self) -> String {
+        use std::fmt::Write as _;
+
+        let mut out = String::new();
+        let threads: Vec<(u64, Arc<Thread>)> = {
+            let handles = self.thread_handles.read().await;
+            handles
+                .iter()
+                .map(|(id, h)| (*id, h.thread.clone()))
+                .collect()
+        };
+        let _ = writeln!(out, "=== THREAD DUMP ({} live threads) ===", threads.len());
+        for (id, thread) in threads {
+            let java_obj = thread.java_object().await;
+            let (name, status) = java_obj.as_object_ref().map_or_else(
+                |_| ("<unknown>".to_owned(), -1),
+                |obj| {
+                    let name = obj
+                        .value("name")
+                        .and_then(|v| v.as_string())
+                        .unwrap_or_else(|_| "<unnamed>".to_owned());
+                    let status = obj
+                        .value("holder")
+                        .ok()
+                        .and_then(|h| {
+                            h.as_object_ref()
+                                .ok()
+                                .and_then(|ho| ho.value("threadStatus").ok())
+                                .and_then(|v| v.as_i32().ok())
+                        })
+                        .or_else(|| {
+                            obj.value("threadStatus")
+                                .ok()
+                                .and_then(|v| v.as_i32().ok())
+                        })
+                        .unwrap_or(-1);
+                    (name, status)
+                },
+            );
+            let interrupted = thread.is_interrupted(false);
+            let _ = writeln!(
+                out,
+                "Thread #{id} \"{name}\" status=0x{status:x} interrupted={interrupted}"
+            );
+            if let Ok(frames) = thread.frames() {
+                for frame in frames.iter().rev().take(40) {
+                    let _ = writeln!(
+                        out,
+                        "    at {}.{} (bci={})",
+                        frame.class().name().replace('/', "."),
+                        frame.method().name(),
+                        frame.program_counter()
+                    );
+                }
+            }
+        }
+        out
+    }
+
     /// Get the VM file handles
     pub(crate) fn file_handles(&self) -> &FileHandleManager {
         &self.file_handles

@@ -140,22 +140,27 @@ pub async fn poll_connect<T: Thread + 'static>(
     let fd_value = parameters.pop()?;
     let vm = thread.vm()?;
     let fd = get_fd(&fd_value)?;
-    if vm.socket_handles().get(&fd).await.is_none() {
+    let Some(handle) = vm.socket_handles().get(&fd).await else {
         return Ok(Some(Value::from(false)));
-    }
-    if finish_connect(&*vm, fd).await? {
+    };
+    // Already transitioned from `Raw` to `TcpStream` (handshake completed).
+    if handle.socket_type.as_raw().is_none() {
         return Ok(Some(Value::from(true)));
     }
-    let handle = vm
-        .socket_handles()
-        .get(&fd)
-        .await
-        .ok_or_else(|| InternalError(format!("socket not found for fd {fd}")))?;
     #[cfg(unix)]
     let raw = handle.socket_type.raw_fd();
     #[cfg(windows)]
     let raw = handle.socket_type.raw_socket();
     drop(handle);
+    // On POSIX, `getpeername()` fails with ENOTCONN until the handshake completes, so
+    // `finish_connect` can short-circuit before polling. On Windows Winsock, `getpeername()`
+    // can succeed while a non-blocking `connect()` is still in `SYN_SENT`, so we MUST wait for
+    // `WSAPoll(POLLOUT)` before completing the connect (otherwise immediate `setsockopt` calls
+    // like `TCP_NODELAY` fail with `WSAEINVAL` / os error 10022).
+    #[cfg(not(windows))]
+    if finish_connect(&*vm, fd).await? {
+        return Ok(Some(Value::from(true)));
+    }
     let timeout = if timeout < -1 {
         -1
     } else {
@@ -385,6 +390,71 @@ mod tests {
         #[cfg(windows)]
         let expected = windows_sys::Win32::Networking::WinSock::POLLOUT;
         assert_eq!(Some(Value::Int(i32::from(expected))), result);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_poll_connect_completes_before_tcp_nodelay() -> Result<()> {
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+        let port = listener.local_addr().expect("local addr").port();
+        let accept_handle = std::thread::spawn(move || {
+            let _ = listener.accept();
+        });
+
+        let (vm, thread) = crate::test::thread().await?;
+        let raw_socket = socket2::Socket::new(
+            socket2::Domain::IPV4,
+            socket2::Type::STREAM,
+            Some(socket2::Protocol::TCP),
+        )
+        .expect("create socket");
+        raw_socket.set_nonblocking(true).expect("set nonblocking");
+        let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().expect("parse addr");
+        let _ = raw_socket.connect(&addr.into());
+
+        let fd = vm.next_nio_fd();
+        vm.socket_handles()
+            .insert(
+                fd,
+                ristretto_types::handles::SocketHandle::new(
+                    ristretto_types::handles::SocketType::Raw(raw_socket),
+                ),
+            )
+            .await?;
+
+        let descriptor = thread
+            .object("java.io.FileDescriptor", "", &[] as &[Value])
+            .await?;
+        crate::java::io::socketfiledescriptor::set_fd(&descriptor, fd)?;
+
+        let connected = poll_connect(
+            thread.clone(),
+            Parameters::new(vec![descriptor.clone(), Value::Long(5000)]),
+        )
+        .await?;
+        assert_eq!(Some(Value::from(true)), connected);
+
+        // Immediately set TCP_NODELAY (level=6 IPPROTO_TCP, opt=1 TCP_NODELAY, value=1).
+        // On Windows this previously failed with WSAEINVAL (os error 10022) if poll_connect
+        // returned before WSAPoll(POLLOUT) completed the handshake.
+        let opt_res = crate::sun::nio::ch::net::options::set_int_option_0(
+            thread,
+            Parameters::new(vec![
+                descriptor,
+                Value::from(false),
+                Value::Int(6),
+                Value::Int(1),
+                Value::Int(1),
+                Value::from(false),
+            ]),
+        )
+        .await?;
+        assert_eq!(None, opt_res);
+
+        let _ = vm.socket_handles().remove(&fd).await;
+        let _ = accept_handle.join();
         Ok(())
     }
 }

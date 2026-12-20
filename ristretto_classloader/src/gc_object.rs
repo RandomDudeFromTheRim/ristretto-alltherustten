@@ -607,7 +607,11 @@ impl GcObject {
     #[must_use]
     #[expect(clippy::cast_possible_truncation, reason = "Java hashCode is 32-bit")]
     pub fn hash_code(&self) -> usize {
-        self.identity().to_i64().cast_unsigned() as usize
+        let mut h = self.identity().to_i64().cast_unsigned().wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        h = (h ^ (h >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        h = (h ^ (h >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        h ^= h >> 31;
+        (((h ^ (h >> 32)) as u32) & 0x7fff_ffff) as usize
     }
 
     /// Attempts to ensure a raw `ObjectHeader`'s monitor header state is inflated

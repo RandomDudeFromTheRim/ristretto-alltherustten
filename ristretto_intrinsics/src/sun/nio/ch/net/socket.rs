@@ -106,8 +106,50 @@ pub(super) async fn finish_connect<V: VM>(vm: &V, fd: i32) -> Result<bool> {
 }
 
 pub(crate) async fn check_connect<V: VM>(vm: &V, fd: i32, block: bool) -> Result<i32> {
+    #[cfg(not(windows))]
     if finish_connect(vm, fd).await? {
         return Ok(1);
+    }
+    #[cfg(windows)]
+    {
+        let Some(handle) = vm.socket_handles().get(&fd).await else {
+            return Ok(IOS_INTERRUPTED);
+        };
+        if handle.socket_type.as_raw().is_none() {
+            return Ok(1);
+        }
+        let raw_fd = usize::try_from(handle.socket_type.raw_socket()).unwrap_or(usize::MAX);
+        drop(handle);
+        if !block {
+            let ready = tokio::task::spawn_blocking(move || {
+                let mut descriptor = windows_sys::Win32::Networking::WinSock::WSAPOLLFD {
+                    fd: raw_fd,
+                    events: windows_sys::Win32::Networking::WinSock::POLLOUT,
+                    revents: 0,
+                };
+                #[expect(unsafe_code)]
+                // SAFETY: descriptor points to one live WSAPOLLFD record.
+                let result = unsafe {
+                    windows_sys::Win32::Networking::WinSock::WSAPoll(&raw mut descriptor, 1, 0)
+                };
+                if result == -1 {
+                    #[expect(unsafe_code)]
+                    // SAFETY: WSAGetLastError has no pointer arguments.
+                    let code =
+                        unsafe { windows_sys::Win32::Networking::WinSock::WSAGetLastError() };
+                    Err(std::io::Error::from_raw_os_error(code))
+                } else {
+                    Ok(result > 0)
+                }
+            })
+            .await
+            .map_err(|error| InternalError(format!("check_connect task failed: {error}")))?
+            .map_err(|error| ristretto_types::JavaError::IoException(error.to_string()))?;
+            if ready && finish_connect(vm, fd).await? {
+                return Ok(1);
+            }
+            return Ok(-2);
+        }
     }
     if !block {
         return Ok(-2);

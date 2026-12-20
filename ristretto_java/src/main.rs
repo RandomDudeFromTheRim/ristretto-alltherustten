@@ -292,6 +292,37 @@ async fn common_main_with_display(
     *vm_holder = Some(vm.clone());
     startup_trace!("[cli] vm created");
 
+    #[cfg(not(target_family = "wasm"))]
+    if let Ok(dump_path) = env::var("RISTRETTO_THREAD_DUMP_FILE")
+        && !dump_path.is_empty()
+    {
+        let interval_secs = env::var("RISTRETTO_THREAD_DUMP_SECS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(20)
+            .max(2);
+        let vm_weak = Arc::downgrade(&vm);
+        tokio::spawn(async move {
+            let started = std::time::Instant::now();
+            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(interval_secs));
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                let Some(vm_ref) = vm_weak.upgrade() else {
+                    break;
+                };
+                let dump = vm_ref.dump_threads_diagnostic().await;
+                if let Ok(mut f) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&dump_path)
+                {
+                    let _ = writeln!(f, "\n--- t={}s ---\n{dump}", started.elapsed().as_secs());
+                }
+            }
+        });
+    }
+
     if cli.share_mode() == Some(ristretto_vm::ShareMode::Dump)
         && cli.mainclass.is_none()
         && cli.jar.is_none()
