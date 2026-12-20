@@ -4,6 +4,121 @@ use ristretto_classfile::JavaStr;
 use ristretto_classloader::Class;
 use std::sync::Arc;
 
+/// Attempts a synchronous, allocation-free Java subtype check (`target.isAssignableFrom(other)`).
+///
+/// Returns `Some(result)` for all non-array classes, interfaces, primitive arrays, different-rank
+/// arrays, and same-rank reference arrays whose base element classes are already resolved. Returns
+/// `None` only when a same-rank reference array's base class has not been cached yet (callers fall
+/// back to the async [`Assignable::is_assignable_from`] path).
+#[must_use]
+pub fn try_is_assignable_from_sync(target: &Class, other: &Class) -> Option<bool> {
+    if std::ptr::eq(target, other) {
+        return Some(true);
+    }
+
+    if target.is_primitive() || other.is_primitive() {
+        return Some(target.name() == other.name());
+    }
+
+    let target_name = target.name();
+    if target_name == "java/lang/Object" {
+        return Some(true);
+    }
+
+    let target_is_array = target.is_array();
+    let other_is_array = other.is_array();
+    if other_is_array {
+        if !target_is_array {
+            return Some(matches!(
+                target_name,
+                "java/lang/Cloneable" | "java/io/Serializable"
+            ));
+        }
+        let target_dims = target.array_dimensions();
+        let other_dims = other.array_dimensions();
+        if target_dims == other_dims {
+            let other_name = other.name();
+            let target_is_prim = !target_name.ends_with(';');
+            let other_is_prim = !other_name.ends_with(';');
+            if target_is_prim && other_is_prim {
+                return Some(target_name == other_name);
+            }
+            if target_is_prim != other_is_prim {
+                return Some(false);
+            }
+            let target_base = target.array_base_class()?;
+            let other_base = other.array_base_class()?;
+            return try_is_assignable_from_sync(target_base, other_base);
+        }
+        if target_dims < other_dims {
+            return Some(matches!(
+                target.array_base_element_type(),
+                "java/lang/Object" | "java/lang/Cloneable" | "java/io/Serializable"
+            ));
+        }
+        return Some(false);
+    }
+
+    if target_is_array {
+        return Some(false);
+    }
+
+    // Both `target` and `other` are non-array, non-primitive reference types.
+    // Walk `other`'s superclass chain first, then interfaces (matching `Assignable::is_assignable_from`).
+    // If any traversed class has not yet had its superclass or interfaces linked by
+    // `resolve_class`, return `None` so callers fall back to the async resolving path rather
+    // than observing a false negative.
+    fn checked_parent(cls: &Class) -> Option<Option<Arc<Class>>> {
+        let parent = cls.parent().ok()?;
+        if parent.is_none() && cls.class_file().super_class != 0 {
+            return None;
+        }
+        Some(parent)
+    }
+
+    fn checked_interfaces(cls: &Class) -> Option<Vec<Arc<Class>>> {
+        let ifaces = cls.interfaces().ok()?;
+        if ifaces.len() < cls.class_file().interfaces.len() {
+            return None;
+        }
+        Some(ifaces)
+    }
+
+    fn implements_interface(target: &Class, cls: &Class) -> Option<bool> {
+        for iface in checked_interfaces(cls)? {
+            if std::ptr::eq(target, iface.as_ref()) {
+                return Some(true);
+            }
+            if implements_interface(target, &iface)? {
+                return Some(true);
+            }
+        }
+        Some(false)
+    }
+
+    if !target.is_interface() {
+        let mut cursor = checked_parent(other)?;
+        while let Some(parent) = cursor {
+            if std::ptr::eq(target, parent.as_ref()) {
+                return Some(true);
+            }
+            cursor = checked_parent(&parent)?;
+        }
+    }
+
+    if implements_interface(target, other)? {
+        return Some(true);
+    }
+    let mut cursor = checked_parent(other)?;
+    while let Some(parent) = cursor {
+        if implements_interface(target, &parent)? {
+            return Some(true);
+        }
+        cursor = checked_parent(&parent)?;
+    }
+    Some(false)
+}
+
 /// Trait for checking type assignability between Java classes.
 pub trait Assignable<T: Thread> {
     /// Returns true if the value can be assigned to the given type.
@@ -176,6 +291,35 @@ mod tests {
             !implementation
                 .is_assignable_from(&*thread, &interface)
                 .await?
+        );
+
+        // Verify synchronous fast-path matches async `is_assignable_from` across all shapes.
+        assert_eq!(try_is_assignable_from_sync(&string, &string), Some(true));
+        assert_eq!(try_is_assignable_from_sync(&object, &string), Some(true));
+        assert_eq!(try_is_assignable_from_sync(&int_array, &other_int_array), Some(true));
+        assert_eq!(try_is_assignable_from_sync(&int_array, &long_array), Some(false));
+        assert_eq!(try_is_assignable_from_sync(&int_array, &string_array), Some(false));
+        assert_eq!(
+            try_is_assignable_from_sync(&object_array, &two_dimensional_string_array),
+            Some(true)
+        );
+        assert_eq!(
+            try_is_assignable_from_sync(&string_array, &two_dimensional_string_array),
+            Some(false)
+        );
+        assert_eq!(try_is_assignable_from_sync(&parent, &child), Some(true));
+        assert_eq!(try_is_assignable_from_sync(&child, &parent), Some(false));
+        assert_eq!(
+            try_is_assignable_from_sync(&interface, &implementation),
+            Some(true)
+        );
+        assert_eq!(
+            try_is_assignable_from_sync(&interface, &unrelated_implementation),
+            Some(false)
+        );
+        assert_eq!(
+            try_is_assignable_from_sync(&implementation, &interface),
+            Some(false)
         );
         Ok(())
     }

@@ -199,6 +199,60 @@ impl GarbageCollector {
         Ok((dst, slot))
     }
 
+    /// Ultra-fast synchronous flat-heap shallow clone directly from the current thread's TLAB.
+    ///
+    /// Never triggers TLAB refill, safepoints, or blocking GC recovery; returns `None` when the
+    /// clone exceeds `MAX_IMMIX_OBJECT_SIZE`, requires `IS_REFERENCE_BIT`, or the TLAB is full
+    /// (callers fall back to [`Self::alloc_flat_clone_rooted_async`]).
+    ///
+    /// # Safety
+    /// `src` must point to a valid, rooted flat JVM `ObjectHeader` belonging to this collector.
+    #[inline]
+    pub unsafe fn try_alloc_flat_clone_fast_rooted(
+        &self,
+        src: HeapRef,
+    ) -> Option<(*mut ObjectHeader, GlobalRootSlot)> {
+        // SAFETY: caller guarantees `src` is a live rooted flat JVM header.
+        let (type_id, aux, is_ref, total_size, has_refs) = unsafe {
+            let hdr = &*src.0;
+            let desc = self.types.get(hdr.type_id)?;
+            let total = desc.total_alloc_size(hdr.aux);
+            let refs = match desc.kind {
+                FlatObjectKind::Instance => !desc.ref_offsets.is_empty(),
+                FlatObjectKind::ReferenceArray => hdr.aux > 0,
+                FlatObjectKind::PrimitiveArray { .. } => false,
+            };
+            (hdr.type_id, hdr.aux, hdr.is_reference_object(), total, refs)
+        };
+        if is_ref {
+            return None;
+        }
+        let dst = self.try_alloc_flat_fast_unrooted(total_size, type_id, aux, 0)?.0;
+        let payload_len = total_size.saturating_sub(HEADER_SIZE);
+        if payload_len > 0 {
+            // SAFETY: both `src` and `dst` are valid live flat allocations of `total_size` bytes.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    ObjectHeader::payload_ptr(src.0),
+                    ObjectHeader::payload_ptr(dst),
+                    payload_len,
+                );
+            }
+        }
+        if has_refs && payload_len > 0 {
+            // SAFETY: `dst` is a live flat allocation of `total_size` bytes.
+            unsafe {
+                self.arena
+                    .mark_card_range_for_addr(dst, HEADER_SIZE, total_size);
+            }
+        }
+        if has_refs {
+            self.enqueue_trace_children_if_active(dst);
+        }
+        let slot = self.root_flat_header(dst);
+        Some((dst, slot))
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "atomic flat JVM allocation and publication across TLAB and LOS paths"

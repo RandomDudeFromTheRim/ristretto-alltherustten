@@ -4,19 +4,47 @@ use ristretto_classfile::VersionSpecification::{
 };
 use ristretto_classfile::attributes::Attribute;
 use ristretto_classfile::{ClassAccessFlags, JAVA_8, JAVA_17, JAVA_21};
-use ristretto_classloader::{Class, Reference, Value};
+use ristretto_classloader::gc_object::primitive_array_class_name;
+use ristretto_classloader::{BorrowedObject, BorrowedReturn, BorrowedValue, Class, Reference, Value};
+use ristretto_gc::TYPE_ID_DOUBLE_ARRAY;
 use ristretto_macros::intrinsic_method;
-use ristretto_types::Assignable;
 use ristretto_types::Error::InternalError;
 use ristretto_types::JavaError::NullPointerException;
 use ristretto_types::{
-    JavaObject, Parameters, Result, Thread, VM, build_protection_domain_for_class,
+    Assignable, ClassRegistry, JavaObject, Parameters, Result, Thread, VM,
+    build_protection_domain_for_class, try_is_assignable_from_sync,
 };
 use std::sync::Arc;
 
+#[inline]
+fn lookup_mirror_class_sync<T: Thread + 'static>(
+    thread: &Arc<T>,
+    obj: BorrowedObject<'_>,
+) -> Option<Arc<Class>> {
+    let vm = thread.vm().ok()?;
+    let registry = ClassRegistry::for_vm(&*vm).ok()?;
+    registry.class_by_identity(obj.identity())
+}
+
+pub fn get_class_access_flags_raw_0_fast<T: Thread + 'static>(
+    thread: &Arc<T>,
+    args: &[BorrowedValue<'_>],
+) -> Result<Option<BorrowedReturn>> {
+    let [BorrowedValue::Object(Some(obj))] = args else {
+        return Ok(None);
+    };
+    let Some(class) = lookup_mirror_class_sync(thread, *obj) else {
+        return Ok(None);
+    };
+    Ok(Some(BorrowedReturn::Int(i32::from(
+        class.class_file().access_flags.bits(),
+    ))))
+}
+
 #[intrinsic_method(
     "java/lang/Class.getClassAccessFlagsRaw0()I",
-    GreaterThanOrEqual(JAVA_21)
+    GreaterThanOrEqual(JAVA_21),
+    fast_sync = get_class_access_flags_raw_0_fast
 )]
 pub async fn get_class_access_flags_raw_0<T: Thread + 'static>(
     thread: Arc<T>,
@@ -166,7 +194,24 @@ fn class_modifiers(class: &Class) -> i32 {
     i32::from(access_flags & excluded_flags_mask)
 }
 
-#[intrinsic_method("java/lang/Class.getModifiers()I", Any)]
+pub fn get_modifiers_fast<T: Thread + 'static>(
+    thread: &Arc<T>,
+    args: &[BorrowedValue<'_>],
+) -> Result<Option<BorrowedReturn>> {
+    let [BorrowedValue::Object(Some(obj))] = args else {
+        return Ok(None);
+    };
+    let Some(class) = lookup_mirror_class_sync(thread, *obj) else {
+        return Ok(None);
+    };
+    Ok(Some(BorrowedReturn::Int(class_modifiers(&class))))
+}
+
+#[intrinsic_method(
+    "java/lang/Class.getModifiers()I",
+    Any,
+    fast_sync = get_modifiers_fast
+)]
 pub async fn get_modifiers<T: Thread + 'static>(
     thread: Arc<T>,
     mut parameters: Parameters,
@@ -283,7 +328,43 @@ pub async fn get_simple_binary_name_0<T: Thread + 'static>(
     Ok(Some(value))
 }
 
-#[intrinsic_method("java/lang/Class.getSuperclass()Ljava/lang/Class;", Any)]
+pub fn get_superclass_fast<T: Thread + 'static>(
+    thread: &Arc<T>,
+    args: &[BorrowedValue<'_>],
+) -> Result<Option<BorrowedReturn>> {
+    let [BorrowedValue::Object(Some(obj))] = args else {
+        return Ok(None);
+    };
+    let Some(class) = lookup_mirror_class_sync(thread, *obj) else {
+        return Ok(None);
+    };
+    if class.is_primitive() || class.is_interface() {
+        return Ok(Some(BorrowedReturn::Null));
+    }
+    match class.parent()? {
+        Some(parent) => {
+            let hdr = parent.cached_object_header();
+            if hdr.is_null() {
+                Ok(None)
+            } else {
+                Ok(Some(BorrowedReturn::PinnedHeader(hdr)))
+            }
+        }
+        None => {
+            if class.is_array() || class.class_file().super_class != 0 {
+                Ok(None)
+            } else {
+                Ok(Some(BorrowedReturn::Null))
+            }
+        }
+    }
+}
+
+#[intrinsic_method(
+    "java/lang/Class.getSuperclass()Ljava/lang/Class;",
+    Any,
+    fast_sync = get_superclass_fast
+)]
 pub async fn get_superclass<T: Thread + 'static>(
     thread: Arc<T>,
     mut parameters: Parameters,
@@ -318,7 +399,24 @@ pub async fn init_class_name<T: Thread + 'static>(
     Ok(Some(value))
 }
 
-#[intrinsic_method("java/lang/Class.isArray()Z", LessThanOrEqual(JAVA_21))]
+pub fn is_array_fast<T: Thread + 'static>(
+    thread: &Arc<T>,
+    args: &[BorrowedValue<'_>],
+) -> Result<Option<BorrowedReturn>> {
+    let [BorrowedValue::Object(Some(obj))] = args else {
+        return Ok(None);
+    };
+    let Some(class) = lookup_mirror_class_sync(thread, *obj) else {
+        return Ok(None);
+    };
+    Ok(Some(BorrowedReturn::Int(i32::from(class.is_array()))))
+}
+
+#[intrinsic_method(
+    "java/lang/Class.isArray()Z",
+    LessThanOrEqual(JAVA_21),
+    fast_sync = is_array_fast
+)]
 pub async fn is_array<T: Thread + 'static>(
     thread: Arc<T>,
     mut parameters: Parameters,
@@ -332,7 +430,31 @@ pub async fn is_array<T: Thread + 'static>(
     }
 }
 
-#[intrinsic_method("java/lang/Class.isAssignableFrom(Ljava/lang/Class;)Z", Any)]
+pub fn is_assignable_from_fast<T: Thread + 'static>(
+    thread: &Arc<T>,
+    args: &[BorrowedValue<'_>],
+) -> Result<Option<BorrowedReturn>> {
+    let [BorrowedValue::Object(Some(self_obj)), BorrowedValue::Object(other_opt)] = args else {
+        return Ok(None);
+    };
+    let Some(other_obj) = other_opt else {
+        return Err(NullPointerException(Some("object cannot be null".to_string())).into());
+    };
+    let Some(self_class) = lookup_mirror_class_sync(thread, *self_obj) else {
+        return Ok(None);
+    };
+    let Some(other_class) = lookup_mirror_class_sync(thread, *other_obj) else {
+        return Ok(None);
+    };
+    Ok(try_is_assignable_from_sync(&self_class, &other_class)
+        .map(|ok| BorrowedReturn::Int(i32::from(ok))))
+}
+
+#[intrinsic_method(
+    "java/lang/Class.isAssignableFrom(Ljava/lang/Class;)Z",
+    Any,
+    fast_sync = is_assignable_from_fast
+)]
 pub async fn is_assignable_from<T: Thread + 'static>(
     thread: Arc<T>,
     mut parameters: Parameters,
@@ -351,7 +473,24 @@ pub async fn is_assignable_from<T: Thread + 'static>(
     }
 }
 
-#[intrinsic_method("java/lang/Class.isHidden()Z", GreaterThanOrEqual(JAVA_17))]
+pub fn is_hidden_fast<T: Thread + 'static>(
+    thread: &Arc<T>,
+    args: &[BorrowedValue<'_>],
+) -> Result<Option<BorrowedReturn>> {
+    let [BorrowedValue::Object(Some(obj))] = args else {
+        return Ok(None);
+    };
+    let Some(class) = lookup_mirror_class_sync(thread, *obj) else {
+        return Ok(None);
+    };
+    Ok(Some(BorrowedReturn::Int(i32::from(class.is_hidden()))))
+}
+
+#[intrinsic_method(
+    "java/lang/Class.isHidden()Z",
+    GreaterThanOrEqual(JAVA_17),
+    fast_sync = is_hidden_fast
+)]
 pub async fn is_hidden<T: Thread + 'static>(
     thread: Arc<T>,
     mut parameters: Parameters,
@@ -361,7 +500,44 @@ pub async fn is_hidden<T: Thread + 'static>(
     Ok(Some(Value::from(class.is_hidden())))
 }
 
-#[intrinsic_method("java/lang/Class.isInstance(Ljava/lang/Object;)Z", Any)]
+pub fn is_instance_fast<T: Thread + 'static>(
+    thread: &Arc<T>,
+    args: &[BorrowedValue<'_>],
+) -> Result<Option<BorrowedReturn>> {
+    let [BorrowedValue::Object(Some(self_obj)), BorrowedValue::Object(compare_opt)] = args else {
+        return Ok(None);
+    };
+    let Some(compare_obj) = compare_opt else {
+        return Ok(Some(BorrowedReturn::Int(0)));
+    };
+    let Some(self_class) = lookup_mirror_class_sync(thread, *self_obj) else {
+        return Ok(None);
+    };
+    let tid = compare_obj.type_id();
+    if tid <= TYPE_ID_DOUBLE_ARRAY {
+        let Some(prim_name) = primitive_array_class_name(tid) else {
+            return Ok(None);
+        };
+        let tname = self_class.name();
+        let ok = tname == prim_name
+            || matches!(
+                tname,
+                "java/lang/Object" | "java/lang/Cloneable" | "java/io/Serializable"
+            );
+        return Ok(Some(BorrowedReturn::Int(i32::from(ok))));
+    }
+    let Some(compare_class) = compare_obj.class_ref() else {
+        return Ok(None);
+    };
+    Ok(try_is_assignable_from_sync(&self_class, compare_class)
+        .map(|ok| BorrowedReturn::Int(i32::from(ok))))
+}
+
+#[intrinsic_method(
+    "java/lang/Class.isInstance(Ljava/lang/Object;)Z",
+    Any,
+    fast_sync = is_instance_fast
+)]
 pub async fn is_instance<T: Thread + 'static>(
     thread: Arc<T>,
     mut parameters: Parameters,
@@ -385,7 +561,24 @@ pub async fn is_instance<T: Thread + 'static>(
     }
 }
 
-#[intrinsic_method("java/lang/Class.isInterface()Z", LessThanOrEqual(JAVA_21))]
+pub fn is_interface_fast<T: Thread + 'static>(
+    thread: &Arc<T>,
+    args: &[BorrowedValue<'_>],
+) -> Result<Option<BorrowedReturn>> {
+    let [BorrowedValue::Object(Some(obj))] = args else {
+        return Ok(None);
+    };
+    let Some(class) = lookup_mirror_class_sync(thread, *obj) else {
+        return Ok(None);
+    };
+    Ok(Some(BorrowedReturn::Int(i32::from(class.is_interface()))))
+}
+
+#[intrinsic_method(
+    "java/lang/Class.isInterface()Z",
+    LessThanOrEqual(JAVA_21),
+    fast_sync = is_interface_fast
+)]
 pub async fn is_interface<T: Thread + 'static>(
     thread: Arc<T>,
     mut parameters: Parameters,
@@ -399,7 +592,24 @@ pub async fn is_interface<T: Thread + 'static>(
     }
 }
 
-#[intrinsic_method("java/lang/Class.isPrimitive()Z", LessThanOrEqual(JAVA_21))]
+pub fn is_primitive_fast<T: Thread + 'static>(
+    thread: &Arc<T>,
+    args: &[BorrowedValue<'_>],
+) -> Result<Option<BorrowedReturn>> {
+    let [BorrowedValue::Object(Some(obj))] = args else {
+        return Ok(None);
+    };
+    let Some(class) = lookup_mirror_class_sync(thread, *obj) else {
+        return Ok(None);
+    };
+    Ok(Some(BorrowedReturn::Int(i32::from(class.is_primitive()))))
+}
+
+#[intrinsic_method(
+    "java/lang/Class.isPrimitive()Z",
+    LessThanOrEqual(JAVA_21),
+    fast_sync = is_primitive_fast
+)]
 pub async fn is_primitive<T: Thread + 'static>(
     thread: Arc<T>,
     mut parameters: Parameters,

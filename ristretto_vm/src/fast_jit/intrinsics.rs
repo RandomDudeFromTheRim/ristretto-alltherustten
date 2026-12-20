@@ -153,10 +153,12 @@ pub(super) extern "C" fn jit_fast_call_sync_intrinsic(
             };
 
             // Ultra-fast direct path for pure non-allocating leaf intrinsics (`currentTimeMillis`,
-            // `nanoTime`, `Math.*`, `Float.*`, `Double.*`): skip TLAB flush, mark-word check, and
-            // monitor inflation completely.
+            // `nanoTime`, `Math.*`, `Float.*`, `Double.*`, `Object.getClass`/`hashCode`,
+            // `Thread.currentThread`, `Class.isPrimitive`/`isInstance`/`isAssignableFrom`/etc.):
+            // skip TLAB flush, mark-word check, and monitor inflation completely.
             if desc.pure_no_gc
-                && let IntrinsicMethod::SyncFast { try_fast, .. } = intrinsic
+                && let IntrinsicMethod::SyncFast { try_fast, .. }
+                | IntrinsicMethod::AsyncFast { try_fast, .. } = intrinsic
             {
                 let fast_res = if desc.arg_kinds.is_empty() {
                     Some(try_fast(vm_ctx.thread, &[]))

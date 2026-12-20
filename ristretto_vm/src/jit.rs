@@ -618,24 +618,8 @@ pub struct Compiler {
         )
     ))]
     generation: std::sync::atomic::AtomicUsize,
-    /// Non-final classes (`Arc::as_ptr` addresses) assumed finalizer-free when eliding
-    /// `java/lang/Object.<init>()V`; cleared and invalidated if a finalizable subclass is linked.
-    #[cfg(any(
-        target_family = "wasm",
-        all(
-            target_endian = "little",
-            target_pointer_width = "64",
-            not(any(
-                target_arch = "mips",
-                target_arch = "mips64",
-                target_os = "dragonfly",
-                target_os = "solaris"
-            ))
-        )
-    ))]
-    non_finalizable_assumed_classes: std::sync::Mutex<ahash::AHashSet<usize>>,
     /// Class Hierarchy Analysis (CHA) registry tracking linked subclasses, interface implementors,
-    /// and live single-implementation assumptions.
+    /// and live single-implementation / non-finalizable assumptions.
     #[cfg(any(
         target_family = "wasm",
         all(
@@ -904,7 +888,6 @@ impl Compiler {
                 fast_invocations: DashMap::new(),
                 retired_fast_functions: std::sync::Mutex::new(Vec::new()),
                 generation: std::sync::atomic::AtomicUsize::new(0),
-                non_finalizable_assumed_classes: std::sync::Mutex::new(ahash::AHashSet::default()),
                 cha: std::sync::Mutex::new(cha::ChaRegistry::default()),
                 observed_call_receivers: DashMap::new(),
                 tier2_attempts: DashMap::new(),
@@ -965,7 +948,6 @@ impl Compiler {
             fast_invocations: DashMap::new(),
             retired_fast_functions: std::sync::Mutex::new(Vec::new()),
             generation: std::sync::atomic::AtomicUsize::new(0),
-            non_finalizable_assumed_classes: std::sync::Mutex::new(ahash::AHashSet::default()),
             cha: std::sync::Mutex::new(cha::ChaRegistry::default()),
             observed_call_receivers: DashMap::new(),
             tier2_attempts: DashMap::new(),
@@ -1060,10 +1042,6 @@ impl Compiler {
             self.tier2_in_flight.clear();
             self.reprofiled_mega.clear();
             self.reopt_candidate_methods.clear();
-            self.non_finalizable_assumed_classes
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clear();
             self.cha
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1169,10 +1147,6 @@ impl Compiler {
             });
             self.fast_invocations
                 .retain(|_, (class_ptr, _)| !unloaded_class_ptrs.contains(class_ptr));
-            self.non_finalizable_assumed_classes
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .retain(|ptr| !unloaded_class_ptrs.contains(ptr));
             self.cha
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1218,10 +1192,18 @@ impl Compiler {
             ))
         )
     ))]
-    pub(crate) fn can_elide_object_init(&self, vm: &VM, caller_class: &Arc<Class>) -> bool {
+    pub(crate) fn can_elide_object_init(
+        &self,
+        vm: &VM,
+        caller_class: &Arc<Class>,
+        dependent_method_key: usize,
+        compile_id: u64,
+    ) -> bool {
         self.can_elide_object_init_with_flag(
             ristretto_types::VM::finalization_enabled(vm),
             caller_class,
+            dependent_method_key,
+            compile_id,
         )
     }
 
@@ -1242,6 +1224,8 @@ impl Compiler {
         &self,
         finalization_enabled: bool,
         caller_class: &Arc<Class>,
+        dependent_method_key: usize,
+        compile_id: u64,
     ) -> bool {
         if !finalization_enabled {
             return true;
@@ -1262,15 +1246,19 @@ impl Compiler {
         {
             return true;
         }
-        if caller_class.has_finalizable_subclass() {
+        if dependent_method_key == 0 || caller_class.has_finalizable_subclass() {
             return false;
         }
         {
-            let mut assumed = self
-                .non_finalizable_assumed_classes
+            let mut cha = self
+                .cha
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            assumed.insert(Arc::as_ptr(caller_class) as usize);
+            cha.record_non_finalizable_dep(
+                Arc::as_ptr(caller_class) as usize,
+                dependent_method_key,
+                compile_id,
+            );
         }
         // Re-check after recording the assumption so a concurrent `on_finalizable_class_linked`
         // either observes our entry or our check observes `mark_finalizable_subclass()`.
@@ -1316,28 +1304,13 @@ impl Compiler {
             )
         ))]
         {
-            let needs_invalidation = {
-                let assumed = self
-                    .non_finalizable_assumed_classes
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if assumed.is_empty() {
-                    false
-                } else {
-                    let mut hit = false;
-                    let mut ancestor = class.parent().ok().flatten();
-                    while let Some(super_cls) = ancestor {
-                        if assumed.contains(&(Arc::as_ptr(&super_cls) as usize)) {
-                            hit = true;
-                            break;
-                        }
-                        ancestor = super_cls.parent().ok().flatten();
-                    }
-                    hit
-                }
-            };
-            if needs_invalidation {
-                self.invalidate_all();
+            let affected = self
+                .cha
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .invalidate_finalizable_ancestors(class);
+            if !affected.is_empty() {
+                self.invalidate_cha_dependents(&affected);
             }
         }
         #[cfg(not(any(
@@ -1671,6 +1644,33 @@ impl Compiler {
         arr[0] == u32::MAX
     }
 
+    /// Returns a human-readable summary of JIT caches and compilation metrics for diagnostics.
+    #[must_use]
+    pub(crate) fn perf_summary(&self) -> String {
+        let fast_len = self.fast_cache.len();
+        let compiled_len = self
+            .fast_cache
+            .iter()
+            .filter(|e| e.value().function.is_some())
+            .count();
+        let retired_len = self
+            .retired_fast_functions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len();
+        let osr_len = self.osr_cache.len();
+        let ord = std::sync::atomic::Ordering::Relaxed;
+        format!(
+            "fast_cache={fast_len} (compiled={compiled_len}) osr_cache={osr_len} retired_fast_functions={retired_len} compiles={} compile_ms={} classes_loaded={} class_load_ms={} class_verify_ms={} class_init_ms={}",
+            self.metrics.total_compiles.load(ord),
+            self.metrics.total_compile_time_ns.load(ord) / 1_000_000,
+            self.metrics.total_loaded_classes.load(ord),
+            self.metrics.class_load_time_ns.load(ord) / 1_000_000,
+            self.metrics.class_verify_time_ns.load(ord) / 1_000_000,
+            self.metrics.class_init_time_ns.load(ord) / 1_000_000,
+        )
+    }
+
     /// Handles a Register-VM deoptimization trap for `method_ptr`, evicting the deoptimized
     /// compiled function, redirecting caller `CallIc`s, and preventing infinite deopt loops.
     #[cfg(any(
@@ -1698,6 +1698,9 @@ impl Compiler {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let removed = if count >= MAX_DEOPTS_BEFORE_INTERP {
+            if crate::perf_profile::is_enabled() {
+                crate::perf_profile::record_deopt(true);
+            }
             let declaring_class_ptr = self
                 .fast_cache
                 .get(&method_ptr)
@@ -1711,6 +1714,9 @@ impl Compiler {
                 },
             )
         } else {
+            if crate::perf_profile::is_enabled() {
+                crate::perf_profile::record_deopt(false);
+            }
             self.fast_cache.remove(&method_ptr).map(|(_, v)| v)
         };
         if let Some(old_entry) = removed {
@@ -2710,6 +2716,9 @@ impl Compiler {
         if is_stack_sensitive_method(class, method)
             || !ristretto_jit::fast::FastCompiler::can_compile(&class_file, method.definition())
         {
+            if crate::perf_profile::is_enabled() {
+                crate::perf_profile::record_can_compile_reject();
+            }
             #[cfg(feature = "execution-profile")]
             self.execution_recorder.rejected(class, method);
             self.fast_cache.insert(
@@ -2857,6 +2866,9 @@ impl Compiler {
         if is_stack_sensitive_method(class, method)
             || !ristretto_jit::fast::FastCompiler::can_compile(&class_file, method.definition())
         {
+            if crate::perf_profile::is_enabled() {
+                crate::perf_profile::record_can_compile_reject();
+            }
             #[cfg(feature = "execution-profile")]
             self.execution_recorder.rejected(class, method);
             self.fast_cache.insert(
@@ -3038,13 +3050,30 @@ impl Compiler {
         );
         let cname = class.name();
         let mname = method.name();
-        let may_touch_monitors = cname == "java/lang/Object"
+        let may_touch_monitors = (cname == "java/lang/Object"
+            && matches!(mname, "wait" | "wait0" | "notify" | "notifyAll"))
             || (cname == "java/lang/Thread" && mname == "holdsLock")
             || matches!(cname, "jdk/internal/misc/Unsafe" | "sun/misc/Unsafe")
             || cname.starts_with("java/lang/management/")
             || cname.starts_with("sun/management/");
         let pure_no_gc = (cname == "java/lang/System"
-            && matches!(mname, "currentTimeMillis" | "nanoTime"))
+            && matches!(mname, "currentTimeMillis" | "nanoTime" | "identityHashCode"))
+            || (cname == "java/lang/Object" && matches!(mname, "getClass" | "hashCode"))
+            || (cname == "java/lang/Thread"
+                && matches!(mname, "currentThread" | "currentCarrierThread"))
+            || (cname == "java/lang/Class"
+                && matches!(
+                    mname,
+                    "isPrimitive"
+                        | "isInterface"
+                        | "isArray"
+                        | "isHidden"
+                        | "isInstance"
+                        | "isAssignableFrom"
+                        | "getModifiers"
+                        | "getClassAccessFlagsRaw0"
+                        | "getSuperclass"
+                ))
             || matches!(
                 cname,
                 "java/lang/Math" | "java/lang/StrictMath" | "java/lang/Float" | "java/lang/Double"

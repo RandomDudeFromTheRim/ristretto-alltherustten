@@ -1742,6 +1742,7 @@ where
     {
         return Err(crate::Error::Exit(state.exit_code().unwrap_or(0)));
     }
+    let profile_start = crate::perf_profile::is_enabled().then(std::time::Instant::now);
     let _stack_sync = if exclude_top_frame {
         FastStackSyncGuard::enter_excluding_top(jit_ctx, vm_ctx)
     } else {
@@ -1769,6 +1770,10 @@ where
         })
     });
     tlab_sync_in(jit_ctx, vm_ctx);
+    if let Some(started) = profile_start {
+        let ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        crate::perf_profile::record_async_exit(ns);
+    }
     out
 }
 
@@ -1808,7 +1813,8 @@ fn guard_ffi<R: Default>(
     name: &'static str,
     f: impl FnOnce() -> R + std::panic::UnwindSafe,
 ) -> R {
-    if let Ok(v) = std::panic::catch_unwind(f) {
+    let profile_start = crate::perf_profile::is_enabled().then(std::time::Instant::now);
+    let result = if let Ok(v) = std::panic::catch_unwind(f) {
         v
     } else {
         tracing::error!("panic caught at fast JIT FFI boundary: {name}");
@@ -1823,7 +1829,12 @@ fn guard_ffi<R: Default>(
             )));
         }
         R::default()
+    };
+    if let Some(started) = profile_start {
+        let ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        crate::perf_profile::record_ffi_helper(name, ns);
     }
+    result
 }
 
 // ---------------------------------------------------------------------------

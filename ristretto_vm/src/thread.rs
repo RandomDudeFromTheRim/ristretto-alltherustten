@@ -1500,6 +1500,11 @@ impl Thread {
         self.current_thread.try_read().ok().map(|obj| obj.clone())
     }
 
+    /// Synchronously reads the carrier Java thread object if the lock is uncontended.
+    pub(crate) fn try_carrier_object_sync(&self) -> Option<Value> {
+        self.carrier_object.try_read().ok().map(|obj| obj.clone())
+    }
+
     /// Set the carrier Java thread object for this platform thread.
     pub async fn set_java_object(&self, new_java_object: Value) {
         {
@@ -2085,12 +2090,20 @@ impl ristretto_types::Thread for Thread {
         Box::pin(async move { Self::java_object(self).await })
     }
 
+    fn try_java_object_sync(&self) -> Option<Value> {
+        Self::try_java_object_sync(self)
+    }
+
     fn set_java_object(&self, value: Value) -> ristretto_types::BoxFuture<'_, ()> {
         Box::pin(async move { Self::set_java_object(self, value).await })
     }
 
     fn carrier_object(&self) -> ristretto_types::BoxFuture<'_, Value> {
         Box::pin(async move { Self::carrier_object(self).await })
+    }
+
+    fn try_carrier_object_sync(&self) -> Option<Value> {
+        Self::try_carrier_object_sync(self)
     }
 
     fn set_current_thread(&self, value: Value) -> ristretto_types::BoxFuture<'_, ()> {

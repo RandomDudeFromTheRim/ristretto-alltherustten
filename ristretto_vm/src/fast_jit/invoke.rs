@@ -64,6 +64,9 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                 if recv_tid != 0
                     && let Some(fn_ptr) = ic_table.lookup_megamorphic(ic_ptr as usize, recv_tid)
                 {
+                    if crate::perf_profile::is_enabled() {
+                        crate::perf_profile::record_invoke_mega_hit();
+                    }
                     let ret = with_fast_jit_stack(|| {
                         // SAFETY: `fn_ptr` is retained in `ic_table.owners` for the caller's
                         // lifetime, `jit_ctx` is live, and the caller's ShadowFrame roots args.
@@ -77,6 +80,9 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
             let owner = unsafe { arc_owner_from_ptr(class_ptr) };
             let caller_class = owner.class.clone();
             let caller_cf = owner.class_file.clone();
+            let invoke_profile_start =
+                crate::perf_profile::is_enabled().then(std::time::Instant::now);
+            let invoke_caller_name = invoke_profile_start.map(|_| caller_class.name().to_owned());
             // Capture the call-site invalidation epoch BEFORE resolving the target so a
             // concurrent class redefinition (`FastIcTable::reset_calls`) prevents publishing a
             // stale pre-redefinition `fn_ptr` or `SLOW_ONLY` state afterwards.
@@ -178,9 +184,9 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
             let raw_args_for_async = raw_args.clone();
             let thread_fin = thread.clone();
 
-            let caller_final_non_finalizable = vm
-                .compiler()
-                .is_some_and(|c| c.can_elide_object_init(&vm, &caller_class));
+            let caller_final_non_finalizable = vm.compiler().is_some_and(|c| {
+                c.can_elide_object_init(&vm, &caller_class, root_caller_method_ptr, 0)
+            });
             let Some(resolved_res) = run_async_gc_safe_coop_then(
                 jit_ctx,
                 vm_ctx,
@@ -478,6 +484,38 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
             ) else {
                 return 0;
             };
+
+            if let Some(started) = invoke_profile_start {
+                let ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                crate::perf_profile::record_invoke_async_miss(
+                    || {
+                        let caller = invoke_caller_name.as_deref().unwrap_or("?");
+                        match &resolved_res {
+                            Ok(InvokeSlowOutcome::FastDirect {
+                                target_class,
+                                target_method,
+                                cache_in_ic,
+                                ..
+                            }) => format!(
+                                "{caller}@{bci} -> {}.{} [FastDirect cache={cache_in_ic}]",
+                                target_class.name(),
+                                target_method.name()
+                            ),
+                            Ok(InvokeSlowOutcome::Executed {
+                                promoted_callee,
+                                mark_slow_only,
+                                ..
+                            }) => format!(
+                                "{caller}@{bci} [Executed promoted={} slow_only={mark_slow_only}]",
+                                promoted_callee.is_some()
+                            ),
+                            Ok(InvokeSlowOutcome::NoopInit) => format!("{caller}@{bci} [NoopInit]"),
+                            Err(_) => format!("{caller}@{bci} [Err]"),
+                        }
+                    },
+                    ns,
+                );
+            }
 
             match resolved_res {
                 Ok(InvokeSlowOutcome::NoopInit) => {

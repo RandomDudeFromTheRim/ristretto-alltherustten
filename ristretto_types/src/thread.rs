@@ -86,11 +86,21 @@ pub trait Thread: Send + Sync {
     /// (`Thread.currentThread()`).
     fn java_object(&self) -> crate::BoxFuture<'_, Value>;
 
+    /// Synchronously reads the Java object for the currently mounted logical thread if uncontended.
+    fn try_java_object_sync(&self) -> Option<Value> {
+        None
+    }
+
     /// Set the carrier Java thread object associated with this platform thread.
     fn set_java_object(&self, value: Value) -> crate::BoxFuture<'_, ()>;
 
     /// Get the underlying platform carrier Java thread object (`Thread.currentCarrierThread()`).
     fn carrier_object(&self) -> crate::BoxFuture<'_, Value>;
+
+    /// Synchronously reads the carrier Java thread object if uncontended.
+    fn try_carrier_object_sync(&self) -> Option<Value> {
+        None
+    }
 
     /// Set the currently mounted logical Java thread (`Thread.setCurrentThread(Thread)`).
     fn set_current_thread(&self, value: Value) -> crate::BoxFuture<'_, ()>;
@@ -538,12 +548,20 @@ impl<T: Thread> Thread for Arc<T> {
         (**self).java_object()
     }
 
+    fn try_java_object_sync(&self) -> Option<Value> {
+        (**self).try_java_object_sync()
+    }
+
     fn set_java_object(&self, value: Value) -> crate::BoxFuture<'_, ()> {
         (**self).set_java_object(value)
     }
 
     fn carrier_object(&self) -> crate::BoxFuture<'_, Value> {
         (**self).carrier_object()
+    }
+
+    fn try_carrier_object_sync(&self) -> Option<Value> {
+        (**self).try_carrier_object_sync()
     }
 
     fn set_current_thread(&self, value: Value) -> crate::BoxFuture<'_, ()> {

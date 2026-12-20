@@ -36,6 +36,10 @@ pub(super) struct ChaRegistry {
     /// Assumed base class/interface `Arc::as_ptr` -> method-precise CHA dependencies relying on a
     /// unique concrete implementation for a specific method under that base class/interface.
     dependents: AHashMap<usize, Vec<ChaDependency>>,
+    /// Non-final class `Arc::as_ptr` assumed finalizer-free for `Object.<init>()V` elision ->
+    /// `(dependent_method_key, compile_id)` pairs that must be invalidated if a finalizable
+    /// subclass is linked (method-precise, zero collateral invalidation).
+    non_finalizable_dependents: AHashMap<usize, Vec<(usize, u64)>>,
     /// Monotonic counter allocating unique tokens for in-flight compilations (`0` reserved).
     next_compile_id: u64,
     /// Active in-flight compilation tokens -> `true` if any CHA assumption recorded for that
@@ -165,9 +169,52 @@ impl ChaRegistry {
     /// pre-invalidation assumptions. Preserves `subclasses`, `interface_impls`, and `classes_by_name`.
     pub(super) fn clear_assumptions(&mut self) {
         self.dependents.clear();
+        self.non_finalizable_dependents.clear();
         for stale in self.active_compiles.values_mut() {
             *stale = true;
         }
+    }
+
+    /// Records that compiled method `dependent_method_key` (and optional in-flight `compile_id`)
+    /// assumed non-final class `assumed_class_ptr` has no finalizable subclasses.
+    pub(super) fn record_non_finalizable_dep(
+        &mut self,
+        assumed_class_ptr: usize,
+        dependent_method_key: usize,
+        compile_id: u64,
+    ) {
+        let deps = self
+            .non_finalizable_dependents
+            .entry(assumed_class_ptr)
+            .or_default();
+        if !deps.contains(&(dependent_method_key, compile_id)) {
+            deps.push((dependent_method_key, compile_id));
+        }
+    }
+
+    /// Invalidates ONLY compiled methods (and marks stale any in-flight compilations) that assumed
+    /// an ancestor of finalizable `class` had no finalizable subclasses.
+    pub(super) fn invalidate_finalizable_ancestors(&mut self, class: &Arc<Class>) -> Vec<usize> {
+        if self.non_finalizable_dependents.is_empty() {
+            return Vec::new();
+        }
+        let mut affected: AHashSet<usize> = AHashSet::default();
+        let mut ancestor = class.parent().ok().flatten();
+        while let Some(super_cls) = ancestor {
+            let ptr = Arc::as_ptr(&super_cls) as usize;
+            if let Some(deps) = self.non_finalizable_dependents.remove(&ptr) {
+                for (method_key, compile_id) in deps {
+                    if compile_id != 0
+                        && let Some(stale) = self.active_compiles.get_mut(&compile_id)
+                    {
+                        *stale = true;
+                    }
+                    affected.insert(method_key);
+                }
+            }
+            ancestor = super_cls.parent().ok().flatten();
+        }
+        affected.into_iter().collect()
     }
 
     /// Removes unloaded classes from CHA hierarchy maps and dependency sets so unloaded classes
@@ -201,6 +248,8 @@ impl ChaRegistry {
             });
             !deps.is_empty()
         });
+        self.non_finalizable_dependents
+            .retain(|ptr, _| !unloaded_class_ptrs.contains(ptr));
     }
 
     /// Looks up a linked class by internal JVM name compatible with `caller_class`'s loader.
@@ -625,6 +674,46 @@ mod tests {
         let unloaded = AHashSet::from([Arc::as_ptr(&tag_impl) as usize]);
         cha.on_classes_unloaded(&unloaded);
         assert!(!cha.finish_compile(unload_id));
+        Ok(())
+    }
+
+    #[test]
+    fn finalizer_elision_invalidates_only_ancestor_dependents() -> crate::Result<()> {
+        let object = make_class("java/lang/Object", None, vec![], ClassAccessFlags::PUBLIC, &[])?;
+        let base_a = make_class(
+            "test/BaseA",
+            Some(object.clone()),
+            vec![],
+            ClassAccessFlags::PUBLIC,
+            &[],
+        )?;
+        let base_b = make_class(
+            "test/BaseB",
+            Some(object),
+            vec![],
+            ClassAccessFlags::PUBLIC,
+            &[],
+        )?;
+        let finalizable_sub_a = make_class(
+            "test/FinalizableSubA",
+            Some(base_a.clone()),
+            vec![],
+            ClassAccessFlags::PUBLIC,
+            &[("finalize", "()V")],
+        )?;
+
+        let mut cha = ChaRegistry::default();
+        let compile_a = cha.begin_compile();
+        let compile_b = cha.begin_compile();
+        cha.record_non_finalizable_dep(Arc::as_ptr(&base_a) as usize, 0xAAAA, compile_a);
+        cha.record_non_finalizable_dep(Arc::as_ptr(&base_b) as usize, 0xBBBB, compile_b);
+
+        // Linking a finalizable subclass of BaseA invalidates ONLY BaseA's dependent (0xAAAA)
+        // and marks compile_a stale; BaseB's dependent (0xBBBB) and compile_b remain untouched.
+        let affected = cha.invalidate_finalizable_ancestors(&finalizable_sub_a);
+        assert_eq!(affected, vec![0xAAAA]);
+        assert!(cha.finish_compile(compile_a));
+        assert!(!cha.finish_compile(compile_b));
         Ok(())
     }
 }

@@ -758,6 +758,45 @@ impl ClassLoader {
         Ok(class)
     }
 
+    /// Synchronously looks up an already-loaded 1-D array class for `component` without awaiting.
+    ///
+    /// Returns `None` if the array class has not yet been created or its defining loader lock is
+    /// contended.
+    #[must_use]
+    pub fn try_cached_array_class(&self, component: &Arc<Class>) -> Option<Arc<Class>> {
+        if component.array_dimensions() >= 255 || component.name() == "void" {
+            return None;
+        }
+        let component_descriptor = Class::convert_to_descriptor(component.name());
+        let mut descriptor = String::with_capacity(1 + component_descriptor.len());
+        descriptor.push('[');
+        descriptor.push_str(&component_descriptor);
+        let name = JavaStr::cow_from_str(&descriptor);
+        let base = if component.is_array() {
+            component.array_base_class().cloned()
+        } else if component.is_primitive() {
+            None
+        } else {
+            Some(component.clone())
+        };
+        let loader_owned = if let Some(ref b) = base {
+            b.class_loader().ok().flatten()
+        } else {
+            None
+        };
+        let defining_loader = loader_owned.as_deref().unwrap_or(self);
+        if let Ok(classes) = defining_loader.classes.try_read()
+            && let Some(class) = classes.get(&*name)
+        {
+            return Some(class.clone());
+        }
+        defining_loader
+            .weak_classes
+            .read()
+            .get(&*name)
+            .and_then(Weak::upgrade)
+    }
+
     /// Get an array's component definition, preserving its defining-loader identity.
     ///
     /// # Errors

@@ -1,7 +1,8 @@
 use crate::java::lang::thread::{ThreadState, clear_thread_interrupted_flag, set_thread_status};
 use ristretto_classfile::VersionSpecification::{Any, GreaterThan, LessThanOrEqual};
 use ristretto_classfile::{JAVA_11, JAVA_17};
-use ristretto_classloader::{BorrowedReturn, BorrowedValue, FlatReference, GcObject, Value};
+use ristretto_classloader::{BorrowedReturn, BorrowedValue, Class, FlatReference, GcObject, Value};
+use ristretto_gc::TYPE_ID_DOUBLE_ARRAY;
 use ristretto_macros::intrinsic_method;
 use ristretto_types::Assignable;
 use ristretto_types::Error::InternalError;
@@ -53,12 +54,122 @@ pub fn get_monitor_id(reference: &GcObject) -> Option<i64> {
     (id != 0).then_some(id)
 }
 
+/// Checks synchronously whether non-array `class` implements `java/lang/Cloneable`.
+/// Returns `None` if any class in the hierarchy has not finished linking.
+fn implements_cloneable_sync(class: &Class) -> Option<bool> {
+    fn checked_parent(cls: &Class) -> Option<Option<Arc<Class>>> {
+        let parent = cls.parent().ok()?;
+        if parent.is_none() && cls.class_file().super_class != 0 {
+            return None;
+        }
+        Some(parent)
+    }
+    fn iface_is_cloneable(cls: &Class) -> Option<bool> {
+        let ifaces = cls.interfaces().ok()?;
+        if ifaces.len() < cls.class_file().interfaces.len() {
+            return None;
+        }
+        for iface in ifaces {
+            if iface.name() == "java/lang/Cloneable" || iface_is_cloneable(&iface)? {
+                return Some(true);
+            }
+        }
+        Some(false)
+    }
+    if iface_is_cloneable(class)? {
+        return Some(true);
+    }
+    let mut cursor = checked_parent(class)?;
+    while let Some(parent) = cursor {
+        if iface_is_cloneable(&parent)? {
+            return Some(true);
+        }
+        cursor = checked_parent(&parent)?;
+    }
+    Some(false)
+}
+
+/// Returns `Some(true)` if `class` or any non-`Object` superclass declares `finalize()V`.
+/// Returns `None` if any superclass has not finished linking.
+fn has_custom_finalizer_sync(class: &Class) -> Option<bool> {
+    if class.name() == "java/lang/Object" {
+        return Some(false);
+    }
+    if class.method("finalize", "()V").is_some() {
+        return Some(true);
+    }
+    let mut cursor = class.parent().ok()?;
+    if cursor.is_none() && class.class_file().super_class != 0 {
+        return None;
+    }
+    while let Some(parent) = cursor {
+        if parent.name() == "java/lang/Object" {
+            return Some(false);
+        }
+        if parent.method("finalize", "()V").is_some() {
+            return Some(true);
+        }
+        let next = parent.parent().ok()?;
+        if next.is_none() && parent.class_file().super_class != 0 {
+            return None;
+        }
+        cursor = next;
+    }
+    Some(false)
+}
+
+/// Zero-async fast path for `java/lang/Object.clone()`.
+///
+/// Handles all arrays (always `Cloneable`, never finalizable) and non-finalizable `Cloneable`
+/// objects directly in the current thread's TLAB; falls back to async `clone` on TLAB miss,
+/// large objects (>16 KiB), `Reference` subclasses, or finalizable objects.
+pub fn clone_fast<T: Thread + 'static>(
+    thread: &Arc<T>,
+    args: &[BorrowedValue<'_>],
+) -> Result<Option<BorrowedReturn>> {
+    let [BorrowedValue::Object(Some(object))] = args else {
+        return Ok(None);
+    };
+    let tid = object.type_id();
+    let is_array = tid <= TYPE_ID_DOUBLE_ARRAY || object.is_reference_array();
+    if !is_array {
+        let Some(obj_class) = object.class_ref() else {
+            return Ok(None);
+        };
+        let Some(is_cloneable) = implements_cloneable_sync(obj_class) else {
+            return Ok(None);
+        };
+        if !is_cloneable {
+            return Err(CloneNotSupportedException(
+                [
+                    "class ",
+                    obj_class.name(),
+                    " does not implement Cloneable",
+                ]
+                .concat(),
+            )
+            .into());
+        }
+        if thread.vm()?.finalization_enabled()
+            && has_custom_finalizer_sync(obj_class).unwrap_or(true)
+        {
+            // Finalizable instance: use async fallback to register with `java.lang.ref.Finalizer`.
+            return Ok(None);
+        }
+    }
+    Ok(object.try_clone_fast().map(BorrowedReturn::Object))
+}
+
 /// Intrinsic methods for `java/lang/Object.clone()`.
 ///
 /// # References
 ///
 /// - [java.lang.Object.clone()](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/Object.html#clone())
-#[intrinsic_method("java/lang/Object.clone()Ljava/lang/Object;", Any)]
+#[intrinsic_method(
+    "java/lang/Object.clone()Ljava/lang/Object;",
+    Any,
+    fast_sync = clone_fast
+)]
 pub async fn clone<T: Thread + 'static>(
     thread: Arc<T>,
     mut parameters: Parameters,
@@ -111,7 +222,7 @@ pub fn get_class_fast<T: Thread + 'static>(
         return Ok(None);
     };
     let tid = object.type_id();
-    if tid <= ristretto_gc::TYPE_ID_DOUBLE_ARRAY {
+    if tid <= TYPE_ID_DOUBLE_ARRAY {
         Ok(thread.vm()?.cached_primitive_array_mirror_return(tid))
     } else {
         Ok(object.cached_class_mirror_return())
@@ -134,7 +245,7 @@ pub async fn get_class<T: Thread + 'static>(
     let object = Value::Object(Some(object));
     let class = ristretto_types::method_resolution::receiver_class(&*thread, &object).await?;
     let class = class.to_object(&thread).await?;
-    if tid <= ristretto_gc::TYPE_ID_DOUBLE_ARRAY
+    if tid <= TYPE_ID_DOUBLE_ARRAY
         && let Value::Object(Some(mirror)) = &class
     {
         thread.vm()?.cache_primitive_array_mirror(tid, mirror);

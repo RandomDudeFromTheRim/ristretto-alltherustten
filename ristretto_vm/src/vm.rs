@@ -727,6 +727,91 @@ impl VM {
         out
     }
 
+    /// Samples the top stack frame of active (non-parked) worker/server threads for the opt-in
+    /// systemic profiler.
+    pub async fn sample_active_threads_for_profile(&self) {
+        if !crate::perf_profile::is_enabled() {
+            return;
+        }
+        let threads: Vec<Arc<Thread>> = {
+            let handles = self.thread_handles.read().await;
+            handles.values().map(|h| h.thread.clone()).collect()
+        };
+        for thread in threads {
+            let Ok(frames) = thread.frames() else {
+                continue;
+            };
+            let Some(top) = frames.last() else {
+                continue;
+            };
+            let cname = top.class().name();
+            let mname = top.method().name();
+            // Skip idle parked / waiting threads
+            if (cname == "java/util/concurrent/locks/LockSupport"
+                && matches!(mname, "park" | "parkNanos" | "parkUntil"))
+                || (cname == "java/lang/Object" && matches!(mname, "wait" | "wait0"))
+                || (cname == "java/lang/ref/Reference" && mname == "processPendingReferences")
+                || (cname == "java/lang/Thread" && mname == "sleep")
+                || (cname == "sun/nio/ch/WEPollSelectorImpl" && mname == "doSelect")
+                || (cname == "sun/nio/fs/WindowsNativeDispatcher"
+                    && mname == "GetQueuedCompletionStatus")
+            {
+                continue;
+            }
+            let parent = frames
+                .len()
+                .checked_sub(2)
+                .and_then(|i| frames.get(i))
+                .map(|f| format!("{}.{}", f.class().name().replace('/', "."), f.method().name()))
+                .unwrap_or_default();
+            let key = format!(
+                "{}.{} (bci={}) <- {parent}",
+                cname.replace('/', "."),
+                mname,
+                top.program_counter()
+            );
+            crate::perf_profile::record_thread_sample(&key);
+        }
+    }
+
+    /// Formats a comprehensive opt-in systemic performance profile (JIT slow paths, GC stats,
+    /// compiler stats, and active-thread stack samples).
+    #[must_use]
+    pub fn dump_perf_profile(&self) -> String {
+        use std::fmt::Write as _;
+
+        let mut out = String::new();
+        out.push_str(&crate::perf_profile::format_counters_report());
+
+        if let Some(compiler) = self.compiler() {
+            let _ = writeln!(out, "\n--- JIT Compiler ---\n  {}", compiler.perf_summary());
+        }
+
+        if let Ok(stats) = self.garbage_collector.statistics() {
+            let _ = writeln!(
+                out,
+                "\n--- GC Statistics ---\n  young={} full={} old={} total_steps={}\n  total_pause_ms={} concurrent_ms={} total_gc_ms={} max_step_ms={}\n  live_objects={} bytes_live_mb={:.1} bytes_managed_mb={:.1} committed_mb={:.1} peak_mb={:.1} total_alloc_mb={:.1}",
+                stats.young_collections,
+                stats.full_collections,
+                stats.old_collections,
+                stats.collection_steps,
+                stats.total_pause_time_us / 1_000,
+                stats.concurrent_time_us / 1_000,
+                stats.total_collection_time.as_millis(),
+                stats
+                    .max_step_duration
+                    .map_or(0, |d| d.as_millis()),
+                stats.live_objects,
+                stats.bytes_live as f64 / (1024.0 * 1024.0),
+                stats.bytes_managed as f64 / (1024.0 * 1024.0),
+                stats.committed_heap_bytes as f64 / (1024.0 * 1024.0),
+                stats.peak_heap_bytes as f64 / (1024.0 * 1024.0),
+                stats.total_allocated_bytes as f64 / (1024.0 * 1024.0),
+            );
+        }
+        out
+    }
+
     /// Get the VM file handles
     pub(crate) fn file_handles(&self) -> &FileHandleManager {
         &self.file_handles

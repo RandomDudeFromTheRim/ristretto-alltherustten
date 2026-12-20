@@ -1393,8 +1393,12 @@ impl ristretto_jit::fast::InlineProvider for VmInlineProvider<'_> {
             return false;
         };
         self.ctx.compiler.is_some_and(|compiler| {
-            compiler
-                .can_elide_object_init_with_flag(self.ctx.finalization_enabled, &caller_owner.class)
+            compiler.can_elide_object_init_with_flag(
+                self.ctx.finalization_enabled,
+                &caller_owner.class,
+                self.root_method_key,
+                self.root_compile_id,
+            )
         })
     }
 

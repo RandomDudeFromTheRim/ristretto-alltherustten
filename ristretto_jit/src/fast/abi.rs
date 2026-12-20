@@ -604,6 +604,9 @@ impl StaticIc {
 /// Number of inline positive subtype cache slots per [`TypeCheckIc`] (`checkcast`/`instanceof`).
 pub const TYPE_CHECK_CACHE_LEN: usize = 6;
 
+/// Number of negative concrete `type_id` cache slots per [`TypeCheckIc`] (`instanceof`).
+pub const TYPE_CHECK_NEG_CACHE_LEN: usize = 4;
+
 /// Inline cache slot for `checkcast` and `instanceof`.
 ///
 /// `state`:
@@ -619,6 +622,10 @@ pub struct TypeCheckIc {
     pub state: AtomicU32,
     pub target_type_id: AtomicU32,
     pub pos_tids: [AtomicU32; TYPE_CHECK_CACHE_LEN],
+    pub neg_tids: [AtomicU32; TYPE_CHECK_NEG_CACHE_LEN],
+    /// Raw `Arc::as_ptr` of the resolved target `Class` (retained in `FastIcTable::owners`),
+    /// enabling zero-async synchronous subtype checks on `pos_tids`/`neg_tids` misses.
+    pub target_class_ptr: AtomicUsize,
 }
 
 impl TypeCheckIc {
@@ -649,6 +656,46 @@ impl TypeCheckIc {
             return;
         }
         for slot in &self.pos_tids {
+            let cur = slot.load(Ordering::Acquire);
+            if cur == tid {
+                return;
+            }
+            if cur == 0 {
+                match slot.compare_exchange(0, tid, Ordering::Release, Ordering::Acquire) {
+                    Ok(_) => return,
+                    Err(observed) if observed == tid => return,
+                    Err(_) => {}
+                }
+            }
+        }
+    }
+
+    /// Returns `true` if `tid` is cached as a verified negative concrete `type_id`.
+    #[inline]
+    #[must_use]
+    pub fn has_negative_tid(&self, tid: u32) -> bool {
+        if tid == 0 {
+            return false;
+        }
+        for slot in &self.neg_tids {
+            let cur = slot.load(Ordering::Acquire);
+            if cur == tid {
+                return true;
+            }
+            if cur == 0 {
+                return false;
+            }
+        }
+        false
+    }
+
+    /// Records a verified negative concrete `type_id` into the first free `neg_tids` slot.
+    #[inline]
+    pub fn record_negative_tid(&self, tid: u32) {
+        if tid == 0 {
+            return;
+        }
+        for slot in &self.neg_tids {
             let cur = slot.load(Ordering::Acquire);
             if cur == tid {
                 return;
@@ -2275,6 +2322,18 @@ impl FastIcTable {
                 if tid != 0 && contains_type_id(tid) {
                     return true;
                 }
+                for slot in &ic.pos_tids {
+                    let ptid = slot.load(Ordering::Acquire);
+                    if ptid != 0 && contains_type_id(ptid) {
+                        return true;
+                    }
+                }
+                for slot in &ic.neg_tids {
+                    let ntid = slot.load(Ordering::Acquire);
+                    if ntid != 0 && contains_type_id(ntid) {
+                        return true;
+                    }
+                }
             }
         }
         false
@@ -2293,9 +2352,25 @@ impl FastIcTable {
         }
         for ic in &self.type_checks {
             let tid = ic.target_type_id.load(Ordering::Acquire);
-            if tid != 0 && contains_type_id(tid) {
+            let target_unloaded = tid != 0 && contains_type_id(tid);
+            let pos_unloaded = ic.pos_tids.iter().any(|s| {
+                let t = s.load(Ordering::Acquire);
+                t != 0 && contains_type_id(t)
+            });
+            let neg_unloaded = ic.neg_tids.iter().any(|s| {
+                let t = s.load(Ordering::Acquire);
+                t != 0 && contains_type_id(t)
+            });
+            if target_unloaded || pos_unloaded || neg_unloaded {
                 ic.state.store(TypeCheckIc::UNRESOLVED, Ordering::Release);
                 ic.target_type_id.store(0, Ordering::Release);
+                ic.target_class_ptr.store(0, Ordering::Release);
+                for slot in &ic.pos_tids {
+                    slot.store(0, Ordering::Release);
+                }
+                for slot in &ic.neg_tids {
+                    slot.store(0, Ordering::Release);
+                }
             }
         }
     }
@@ -2616,11 +2691,16 @@ mod tests {
                 .state
                 .store(TypeCheckIc::EXACT_MATCH_ONLY, Ordering::Release);
             tc_ic.target_type_id.store(44, Ordering::Release);
+            tc_ic.record_negative_tid(45);
+            tc_ic.target_class_ptr.store(0x1234, Ordering::Release);
+            assert!(tc_ic.has_negative_tid(45));
+            assert!(!tc_ic.has_negative_tid(46));
         }
         assert!(table.references_type_ids(|tid| tid == 44));
+        assert!(table.references_type_ids(|tid| tid == 45));
 
         table.reset_for_unloaded_types(|tid| tid == 43 || tid == 44);
-        assert!(!table.references_type_ids(|tid| tid == 42 || tid == 43 || tid == 44));
+        assert!(!table.references_type_ids(|tid| tid == 42 || tid == 43 || tid == 44 || tid == 45));
         if let Some(alloc_ic) = table.allocs.first() {
             assert_eq!(alloc_ic.state.load(Ordering::Acquire), AllocIc::UNRESOLVED);
             assert_eq!(alloc_ic.type_id.load(Ordering::Acquire), 0);
@@ -2628,6 +2708,8 @@ mod tests {
         if let Some(tc_ic) = table.type_checks.first() {
             assert_eq!(tc_ic.state.load(Ordering::Acquire), TypeCheckIc::UNRESOLVED);
             assert_eq!(tc_ic.target_type_id.load(Ordering::Acquire), 0);
+            assert_eq!(tc_ic.target_class_ptr.load(Ordering::Acquire), 0);
+            assert!(!tc_ic.has_negative_tid(45));
         }
     }
 }

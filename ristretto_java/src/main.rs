@@ -323,6 +323,34 @@ async fn common_main_with_display(
         });
     }
 
+    #[cfg(not(target_family = "wasm"))]
+    if let Ok(perf_path) = env::var("RISTRETTO_PERF_PROFILE_FILE")
+        && !perf_path.is_empty()
+    {
+        let vm_weak = Arc::downgrade(&vm);
+        tokio::spawn(async move {
+            let started = std::time::Instant::now();
+            let mut sample_tick = tokio::time::interval(std::time::Duration::from_millis(250));
+            let mut ticks = 0u64;
+            loop {
+                sample_tick.tick().await;
+                let Some(vm_ref) = vm_weak.upgrade() else {
+                    break;
+                };
+                vm_ref.sample_active_threads_for_profile().await;
+                ticks += 1;
+                // Write snapshot every 15s (60 * 250ms)
+                if ticks.is_multiple_of(60) {
+                    let report = vm_ref.dump_perf_profile();
+                    let _ = std::fs::write(
+                        &perf_path,
+                        format!("=== PERF PROFILE t={}s ===\n{report}", started.elapsed().as_secs()),
+                    );
+                }
+            }
+        });
+    }
+
     if cli.share_mode() == Some(ristretto_vm::ShareMode::Dump)
         && cli.mainclass.is_none()
         && cli.jar.is_none()

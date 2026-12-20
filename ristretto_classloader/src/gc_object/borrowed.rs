@@ -220,6 +220,33 @@ impl<'a> BorrowedObject<'a> {
         Ok(())
     }
 
+    /// Borrows the runtime [`crate::Class`] of this object or reference array with zero refcount
+    /// updates. Returns `None` for primitive arrays (`type_id <= TYPE_ID_DOUBLE_ARRAY`).
+    #[inline]
+    #[must_use]
+    pub fn class_ref(self) -> Option<&'a crate::Class> {
+        if self.type_id() <= TYPE_ID_DOUBLE_ARRAY {
+            return None;
+        }
+        // SAFETY: `self.header` is live and rooted for `'a`.
+        unsafe { flat_header_class_ref(self.collector, self.header) }
+    }
+
+    /// Attempts a fast synchronous shallow clone directly inside the current thread's TLAB.
+    ///
+    /// Returns `None` when the object exceeds `MAX_IMMIX_OBJECT_SIZE`, requires `IS_REFERENCE_BIT`,
+    /// or the TLAB needs refilling/GC recovery (callers fall back to async cloning).
+    #[inline]
+    #[must_use]
+    pub fn try_clone_fast(self) -> Option<GcObject> {
+        // SAFETY: `self.header` is live and rooted by caller's frame for `'a`.
+        let (dst, slot) = unsafe {
+            self.collector
+                .try_alloc_flat_clone_fast_rooted(HeapRef(self.header))?
+        };
+        Some(GcObject::from_owned_root(self.collector, dst, slot))
+    }
+
     /// Promotes this borrowed reference into an owning rooted [`GcObject`].
     #[inline]
     #[must_use]

@@ -108,6 +108,7 @@ pub use intrinsic_methods::{
 };
 mod java_object;
 pub mod jdwp;
+pub(crate) mod perf_profile;
 mod jit;
 pub mod jni;
 pub mod jvmti;

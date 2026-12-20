@@ -1,8 +1,12 @@
 use crate::java::lang::class::get_class_no_init;
 use ristretto_classfile::BaseType;
 use ristretto_classfile::VersionSpecification::Any;
-use ristretto_classloader::{Class, Value};
-use ristretto_gc::GarbageCollector;
+use ristretto_classloader::{BorrowedReturn, BorrowedValue, Class, GcObject, Value};
+use ristretto_gc::{
+    GarbageCollector, HEADER_SIZE, TYPE_ID_BOOLEAN_ARRAY, TYPE_ID_BYTE_ARRAY, TYPE_ID_CHAR_ARRAY,
+    TYPE_ID_DOUBLE_ARRAY, TYPE_ID_FLOAT_ARRAY, TYPE_ID_INT_ARRAY, TYPE_ID_LONG_ARRAY,
+    TYPE_ID_SHORT_ARRAY,
+};
 use ristretto_macros::intrinsic_method;
 use ristretto_types::Error::InternalError;
 use ristretto_types::JavaError::{
@@ -11,7 +15,7 @@ use ristretto_types::JavaError::{
 use ristretto_types::array::{
     ArrayNodeBudget, allocate_null_reference_array_in_async, allocate_primitive_array_in_async,
 };
-use ristretto_types::{Parameters, Result, Thread, VM};
+use ristretto_types::{ClassRegistry, Parameters, Result, Thread, VM};
 use std::sync::Arc;
 
 #[intrinsic_method(
@@ -171,9 +175,86 @@ async fn allocate_array_nodes(
     Ok(parent)
 }
 
+/// Zero-async TLAB fast path for `java/lang/reflect/Array.newArray(Class, int)`.
+///
+/// Allocates primitive arrays and already-loaded reference arrays directly from the current
+/// thread's TLAB; falls back to async `new_array` on uncached array classes, TLAB miss, or
+/// large arrays (>16 KiB).
+pub fn new_array_fast<T: Thread + 'static>(
+    thread: &Arc<T>,
+    args: &[BorrowedValue<'_>],
+) -> Result<Option<BorrowedReturn>> {
+    let [BorrowedValue::Object(comp_opt), BorrowedValue::Int(length_i32)] = args else {
+        return Ok(None);
+    };
+    if *length_i32 < 0 {
+        return Err(NegativeArraySizeException(length_i32.to_string()).into());
+    }
+    let Some(comp_obj) = comp_opt else {
+        return Err(NullPointerException(None).into());
+    };
+    #[expect(clippy::cast_sign_loss)]
+    let length = *length_i32 as usize;
+    let Ok(length_u32) = u32::try_from(length) else {
+        return Ok(None);
+    };
+    let vm = thread.vm()?;
+    let Some(component) = ClassRegistry::for_vm(&*vm)?.class_by_identity(comp_obj.identity())
+    else {
+        return Ok(None);
+    };
+    if component.name() == "void" || component.array_dimensions() == 255 {
+        return Err(
+            IllegalArgumentException("Invalid array component or dimensions".to_string()).into(),
+        );
+    }
+    let gc = vm.garbage_collector();
+    let (type_id, elem_size) = match component.name() {
+        "boolean" => (TYPE_ID_BOOLEAN_ARRAY, 1usize),
+        "byte" => (TYPE_ID_BYTE_ARRAY, 1usize),
+        "char" => (TYPE_ID_CHAR_ARRAY, 2usize),
+        "short" => (TYPE_ID_SHORT_ARRAY, 2usize),
+        "int" => (TYPE_ID_INT_ARRAY, 4usize),
+        "float" => (TYPE_ID_FLOAT_ARRAY, 4usize),
+        "long" => (TYPE_ID_LONG_ARRAY, 8usize),
+        "double" => (TYPE_ID_DOUBLE_ARRAY, 8usize),
+        _ => {
+            let class_loader_lock = vm.class_loader();
+            let Ok(loader_guard) = class_loader_lock.try_read() else {
+                return Ok(None);
+            };
+            let Some(arr_class) = loader_guard.try_cached_array_class(&component) else {
+                return Ok(None);
+            };
+            drop(loader_guard);
+            // Ensure the cached array class has already been resolved (`parent == Object`).
+            if arr_class.parent().ok().flatten().is_none() {
+                return Ok(None);
+            }
+            let Ok(tid) = arr_class.gc_type_id(gc) else {
+                return Ok(None);
+            };
+            (tid, size_of::<usize>())
+        }
+    };
+    let Some(payload_bytes) = length.checked_mul(elem_size) else {
+        return Ok(None);
+    };
+    let Some(total_size) = HEADER_SIZE.checked_add(payload_bytes) else {
+        return Ok(None);
+    };
+    let Some(href) = gc.try_alloc_flat_fast_unrooted(total_size, type_id, length_u32, 0) else {
+        return Ok(None);
+    };
+    Ok(Some(BorrowedReturn::Object(
+        GcObject::from_live_header_rooted(gc, href.0),
+    )))
+}
+
 #[intrinsic_method(
     "java/lang/reflect/Array.newArray(Ljava/lang/Class;I)Ljava/lang/Object;",
-    Any
+    Any,
+    fast_sync = new_array_fast
 )]
 pub async fn new_array<T: Thread + 'static>(
     thread: Arc<T>,

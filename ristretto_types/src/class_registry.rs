@@ -448,6 +448,14 @@ impl ClassRegistry {
         self.mirrors.read().get(&(reference.identity())).cloned()
     }
 
+    /// Recover the exact definition represented by a Java mirror's stable [`ObjectId`]
+    /// without rooting a [`Value`] (zero-refcount fast path for borrowed intrinsics).
+    #[inline]
+    #[must_use]
+    pub fn class_by_identity(&self, id: ObjectId) -> Option<Arc<Class>> {
+        self.mirrors.read().get(&id).cloned()
+    }
+
     /// Return all classes that have registered canonical Java mirrors.
     #[must_use]
     pub fn all_mirrors(&self) -> Vec<Arc<Class>> {

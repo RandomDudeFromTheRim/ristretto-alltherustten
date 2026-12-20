@@ -1,7 +1,7 @@
 use bitflags::bitflags;
 use ristretto_classfile::VersionSpecification::{Any, Equal, GreaterThanOrEqual, LessThanOrEqual};
 use ristretto_classfile::{JAVA_11, JAVA_17, JAVA_21, JAVA_25};
-use ristretto_classloader::{Reference, Value};
+use ristretto_classloader::{BorrowedReturn, BorrowedValue, Reference, Value};
 use ristretto_macros::intrinsic_method;
 use ristretto_types::VM;
 use ristretto_types::handles::ThreadHandle;
@@ -162,9 +162,22 @@ pub async fn count_stack_frames<T: Thread + 'static>(
     Ok(Some(Value::Int(frames)))
 }
 
+/// Zero-async fast path for `Thread.currentCarrierThread()`.
+pub fn current_carrier_thread_fast<T: Thread + 'static>(
+    thread: &Arc<T>,
+    _args: &[BorrowedValue<'_>],
+) -> Result<Option<BorrowedReturn>> {
+    match thread.try_carrier_object_sync() {
+        Some(Value::Object(Some(obj))) => Ok(Some(BorrowedReturn::Object(obj))),
+        Some(Value::Object(None)) => Ok(Some(BorrowedReturn::Null)),
+        _ => Ok(None),
+    }
+}
+
 #[intrinsic_method(
     "java/lang/Thread.currentCarrierThread()Ljava/lang/Thread;",
-    GreaterThanOrEqual(JAVA_21)
+    GreaterThanOrEqual(JAVA_21),
+    fast_sync = current_carrier_thread_fast
 )]
 pub async fn current_carrier_thread<T: Thread + 'static>(
     thread: Arc<T>,
@@ -174,7 +187,23 @@ pub async fn current_carrier_thread<T: Thread + 'static>(
     Ok(Some(carrier))
 }
 
-#[intrinsic_method("java/lang/Thread.currentThread()Ljava/lang/Thread;", Any)]
+/// Zero-async fast path for `Thread.currentThread()`.
+pub fn current_thread_fast<T: Thread + 'static>(
+    thread: &Arc<T>,
+    _args: &[BorrowedValue<'_>],
+) -> Result<Option<BorrowedReturn>> {
+    match thread.try_java_object_sync() {
+        Some(Value::Object(Some(obj))) => Ok(Some(BorrowedReturn::Object(obj))),
+        Some(Value::Object(None)) => Ok(Some(BorrowedReturn::Null)),
+        _ => Ok(None),
+    }
+}
+
+#[intrinsic_method(
+    "java/lang/Thread.currentThread()Ljava/lang/Thread;",
+    Any,
+    fast_sync = current_thread_fast
+)]
 pub async fn current_thread<T: Thread + 'static>(
     thread: Arc<T>,
     _parameters: Parameters,
