@@ -89,35 +89,6 @@ fn implements_cloneable_sync(class: &Class) -> Option<bool> {
     Some(false)
 }
 
-/// Returns `Some(true)` if `class` or any non-`Object` superclass declares `finalize()V`.
-/// Returns `None` if any superclass has not finished linking.
-fn has_custom_finalizer_sync(class: &Class) -> Option<bool> {
-    if class.name() == "java/lang/Object" {
-        return Some(false);
-    }
-    if class.method("finalize", "()V").is_some() {
-        return Some(true);
-    }
-    let mut cursor = class.parent().ok()?;
-    if cursor.is_none() && class.class_file().super_class != 0 {
-        return None;
-    }
-    while let Some(parent) = cursor {
-        if parent.name() == "java/lang/Object" {
-            return Some(false);
-        }
-        if parent.method("finalize", "()V").is_some() {
-            return Some(true);
-        }
-        let next = parent.parent().ok()?;
-        if next.is_none() && parent.class_file().super_class != 0 {
-            return None;
-        }
-        cursor = next;
-    }
-    Some(false)
-}
-
 /// Zero-async fast path for `java/lang/Object.clone()`.
 ///
 /// Handles all arrays (always `Cloneable`, never finalizable) and non-finalizable `Cloneable`
@@ -151,13 +122,13 @@ pub fn clone_fast<T: Thread + 'static>(
             .into());
         }
         if thread.vm()?.finalization_enabled()
-            && has_custom_finalizer_sync(obj_class).unwrap_or(true)
+            && obj_class.instance_layout().ok().is_none_or(|l| l.has_finalizer)
         {
             // Finalizable instance: use async fallback to register with `java.lang.ref.Finalizer`.
             return Ok(None);
         }
     }
-    Ok(object.try_clone_fast().map(BorrowedReturn::Object))
+    Ok(object.try_clone_fast_raw())
 }
 
 /// Intrinsic methods for `java/lang/Object.clone()`.

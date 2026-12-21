@@ -16,10 +16,11 @@ use ristretto_classloader::{Class, GcObject, Method, Value};
 use ristretto_gc::{HeapRef, ObjectHeader, TYPE_ID_DOUBLE_ARRAY};
 use ristretto_jit::fast::{
     CallIc, CallIcTarget, FAST_INVOKE_INTERFACE, FAST_INVOKE_SPECIAL, FAST_INVOKE_STATIC,
-    FAST_INVOKE_VIRTUAL, FastFunction, FastIcTable, FastJitContext, VarHandleFastEntry,
+    FAST_INVOKE_VIRTUAL, FastFunction, FastIcTable, FastJitContext, MhSiteFastEntry,
+    VarHandleFastEntry, header_bits,
 };
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[expect(
     clippy::too_many_lines,
@@ -54,152 +55,170 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                 &[]
             };
 
-            // Fast synchronous dispatch for `CallIc::MEGAMORPHIC` virtual/interface sites (>4
-            // receiver classes): looks up `(ic_addr, recv_tid) -> fn_ptr` directly without
-            // entering `run_async_gc_safe`, `block_in_place`, or `FastStackSyncGuard`.
+            // Fast lock-free synchronous dispatch for `MEGAMORPHIC`, `VARHANDLE_FAST` /
+            // `VARHANDLE_CHECKED`, and `MH_SITE_FAST` sites using a single `CallIc::state` load
+            // (zero `RwLock` and zero `HashMap` lookup on VarHandle/MethodHandle hot paths).
             if let Some(ic) = ic_opt
-                && ic.state.load(Ordering::Acquire) == CallIc::MEGAMORPHIC
                 && let Some(&raw_recv) = raw_args_slice.first()
                 && raw_recv != 0
             {
-                // SAFETY: receiver is non-null and rooted by the caller's ShadowFrame.
-                let recv_tid = unsafe { (*(raw_recv as usize as *const ObjectHeader)).type_id };
-                if recv_tid != 0
-                    && let Some(fn_ptr) = ic_table.lookup_megamorphic(ic_ptr as usize, recv_tid)
-                {
-                    if crate::perf_profile::is_enabled() {
-                        crate::perf_profile::record_invoke_mega_hit();
-                    }
-                    let ret = with_fast_jit_stack(|| {
-                        // SAFETY: `fn_ptr` is retained in `ic_table.owners` for the caller's
-                        // lifetime, `jit_ctx` is live, and the caller's ShadowFrame roots args.
-                        unsafe { FastFunction::call_raw_addr(fn_ptr, jit_ctx, raw_args_slice) }
-                    });
-                    return ret as i64;
-                }
-            }
-
-            // Fast synchronous dispatch for polymorphic `java/lang/invoke/VarHandle` sites:
-            // delegates directly to the JIT-compiled JDK `VarForm` static accessor method when
-            // receiver `type_id` matches and `VarHandle.exact == false`, bypassing
-            // `run_async_gc_safe`, `block_in_place`, and `FastStackSyncGuard`.
-            if !ic_ptr.is_null()
-                && let Some(&raw_recv) = raw_args_slice.first()
-                && raw_recv != 0
-                && let Some(vh) = ic_table.lookup_varhandle(ic_ptr as usize)
-            {
-                // SAFETY: receiver is non-null and rooted by the caller's ShadowFrame.
-                let recv_tid = unsafe { (*(raw_recv as usize as *const ObjectHeader)).type_id };
-                if recv_tid == vh.recv_tid {
-                    let exact_ok = if vh.allow_exact {
-                        true
-                    } else {
-                        // SAFETY: `vh.exact_byte_offset` is the verified byte offset of `VarHandle.exact`.
-                        let is_exact = unsafe {
-                            *((raw_recv as usize as *const u8).add(vh.exact_byte_offset as usize))
-                        };
-                        is_exact == 0
-                    };
-                    if exact_ok {
-                        if crate::perf_profile::is_enabled() {
-                            crate::perf_profile::record_invoke_mega_hit();
-                        }
-                        let ret = with_fast_jit_stack(|| {
-                            // SAFETY: `vh.accessor_fn_ptr` is retained in `ic_table.owners`,
-                            // `jit_ctx` is live, and caller's ShadowFrame roots args.
-                            unsafe {
-                                FastFunction::call_raw_addr(
-                                    vh.accessor_fn_ptr,
-                                    jit_ctx,
-                                    raw_args_slice,
-                                )
+                match ic.state.load(Ordering::Acquire) {
+                    CallIc::MEGAMORPHIC => {
+                        // SAFETY: receiver is non-null and rooted by the caller's ShadowFrame.
+                        let recv_tid =
+                            unsafe { (*(raw_recv as usize as *const ObjectHeader)).type_id };
+                        if recv_tid != 0
+                            && let Some(fn_ptr) =
+                                ic_table.lookup_megamorphic(ic_ptr as usize, recv_tid)
+                        {
+                            if crate::perf_profile::is_enabled() {
+                                crate::perf_profile::record_invoke_mega_hit();
                             }
-                        });
-                        if jit_ctx.pending_exception != 0 {
-                            return 0;
-                        }
-                        if vh.discard_return {
-                            return 0;
-                        }
-                        if vh.ret_check_class_ptr != 0 && ret != 0 {
-                            let ret_hdr = ret as usize as *mut ObjectHeader;
-                            // SAFETY: returned object is live on attached mutator thread.
-                            let ret_tid = unsafe { (*ret_hdr).type_id };
-                            // SAFETY: `ret_check_class_ptr` is retained in `ic_table.owners`.
-                            let target = unsafe { &*(vh.ret_check_class_ptr as *const Class) };
-                            let ok = if ret_tid <= TYPE_ID_DOUBLE_ARRAY {
-                                primitive_array_class_name(ret_tid).is_some_and(|p| {
-                                    target.name() == p
-                                        || matches!(
-                                            target.name(),
-                                            "java/lang/Object"
-                                                | "java/lang/Cloneable"
-                                                | "java/io/Serializable"
-                                        )
-                                })
-                            } else {
-                                // SAFETY: `ret_hdr` is a live flat object in `vm_ctx.gc`.
-                                unsafe { flat_header_class_ref(vm_ctx.gc, ret_hdr) }
-                                    .and_then(|c| {
-                                        ristretto_types::try_is_assignable_from_sync(target, c)
-                                    })
-                                    .unwrap_or(false)
-                            };
-                            if !ok {
-                                // SAFETY: `ret_hdr` is live in `vm_ctx.gc`.
-                                let src_name = unsafe {
-                                    flat_heap_ref_class_name(vm_ctx.gc, HeapRef(ret_hdr))
+                            let ret = with_fast_jit_stack(|| {
+                                // SAFETY: `fn_ptr` is retained in `ic_table.owners` for the caller's
+                                // lifetime, `jit_ctx` is live, and the caller's ShadowFrame roots args.
+                                unsafe {
+                                    FastFunction::call_raw_addr(fn_ptr, jit_ctx, raw_args_slice)
                                 }
-                                .unwrap_or_else(|_| "java/lang/Object".to_owned())
-                                .replace('/', ".");
-                                record_error(
+                            });
+                            return ret as i64;
+                        }
+                    }
+                    CallIc::VARHANDLE_FAST | CallIc::VARHANDLE_CHECKED => {
+                        let vh_addr = ic.mega_ptr.load(Ordering::Acquire);
+                        if vh_addr != 0 {
+                            // SAFETY: `vh_addr` points to a pinned `Arc<VarHandleFastEntry>` in `ic_table.owners`.
+                            let vh = unsafe { &*(vh_addr as *const VarHandleFastEntry) };
+                            // SAFETY: receiver is non-null and rooted by the caller's ShadowFrame.
+                            let recv_tid =
+                                unsafe { (*(raw_recv as usize as *const ObjectHeader)).type_id };
+                            if recv_tid == vh.recv_tid {
+                                let exact_ok = if vh.allow_exact() {
+                                    true
+                                } else {
+                                    // SAFETY: `vh.exact_byte_offset` is the verified byte offset of `VarHandle.exact`.
+                                    let is_exact = unsafe {
+                                        *((raw_recv as usize as *const u8)
+                                            .add(vh.exact_byte_offset as usize))
+                                    };
+                                    is_exact == 0
+                                };
+                                let acc_fn_ptr = vh.accessor_fn_ptr.load(Ordering::Acquire);
+                                if exact_ok && acc_fn_ptr != 0 {
+                                    if crate::perf_profile::is_enabled() {
+                                        crate::perf_profile::record_invoke_mega_hit();
+                                    }
+                                    let ret = with_fast_jit_stack(|| {
+                                        // SAFETY: `acc_fn_ptr` is retained in `ic_table.owners`,
+                                        // `jit_ctx` is live, and caller's ShadowFrame roots args.
+                                        unsafe {
+                                            FastFunction::call_raw_addr(
+                                                acc_fn_ptr,
+                                                jit_ctx,
+                                                raw_args_slice,
+                                            )
+                                        }
+                                    });
+                                    if jit_ctx.pending_exception != 0 {
+                                        return 0;
+                                    }
+                                    if vh.discard_return() {
+                                        return 0;
+                                    }
+                                    if vh.ret_check_class_ptr != 0 && ret != 0 {
+                                        let ret_hdr = ret as usize as *mut ObjectHeader;
+                                        // SAFETY: returned object is live on attached mutator thread.
+                                        let ret_tid = unsafe { (*ret_hdr).type_id };
+                                        // SAFETY: `ret_check_class_ptr` is retained in `ic_table.owners`.
+                                        let target =
+                                            unsafe { &*(vh.ret_check_class_ptr as *const Class) };
+                                        let ok = if ret_tid <= TYPE_ID_DOUBLE_ARRAY {
+                                            primitive_array_class_name(ret_tid).is_some_and(|p| {
+                                                target.name() == p
+                                                    || matches!(
+                                                        target.name(),
+                                                        "java/lang/Object"
+                                                            | "java/lang/Cloneable"
+                                                            | "java/io/Serializable"
+                                                    )
+                                            })
+                                        } else {
+                                            // SAFETY: `ret_hdr` is a live flat object in `vm_ctx.gc`.
+                                            unsafe { flat_header_class_ref(vm_ctx.gc, ret_hdr) }
+                                                .and_then(|c| {
+                                                    ristretto_types::try_is_assignable_from_sync(
+                                                        target, c,
+                                                    )
+                                                })
+                                                .unwrap_or(false)
+                                        };
+                                        if !ok {
+                                            // SAFETY: `ret_hdr` is live in `vm_ctx.gc`.
+                                            let src_name = unsafe {
+                                                flat_heap_ref_class_name(
+                                                    vm_ctx.gc,
+                                                    HeapRef(ret_hdr),
+                                                )
+                                            }
+                                            .unwrap_or_else(|_| "java/lang/Object".to_owned())
+                                            .replace('/', ".");
+                                            record_error(
+                                                jit_ctx,
+                                                vm_ctx,
+                                                bci,
+                                                crate::JavaError::ClassCastException {
+                                                    source_class_name: src_name,
+                                                    target_class_name: target
+                                                        .name()
+                                                        .replace('/', "."),
+                                                }
+                                                .into(),
+                                            );
+                                            return 0;
+                                        }
+                                    }
+                                    return ret as i64;
+                                }
+                            }
+                        }
+                    }
+                    CallIc::MH_SITE_FAST => {
+                        let site_addr = ic.mega_ptr.load(Ordering::Acquire);
+                        if site_addr != 0
+                            && let Some(compiler) = vm_ctx.vm.compiler()
+                        {
+                            // SAFETY: `site_addr` points to a pinned `Arc<MhSiteFastEntry>` in `ic_table.owners`.
+                            let site = unsafe { &*(site_addr as *const MhSiteFastEntry) };
+                            let recv_hdr = raw_recv as usize as *mut ObjectHeader;
+                            // Fast inline read of already-assigned 48-bit `ObjectId` from `mark_word`.
+                            // SAFETY: `recv_hdr` is non-null and rooted by the caller's ShadowFrame.
+                            let mw = unsafe { (*recv_hdr).mark_word.load(Ordering::Relaxed) };
+                            let mh_id = if (mw & header_bits::HASH_BIT) != 0 {
+                                mw >> header_bits::ID_HASH_SHIFT
+                            } else {
+                                // SAFETY: `recv_hdr` is live and rooted.
+                                unsafe { vm_ctx.gc.flat_object_identity(recv_hdr) }
+                                    .to_i64()
+                                    .cast_unsigned()
+                            };
+                            if let Some(cached) = compiler.lookup_mh_plan(mh_id)
+                                && (!site.is_exact || cached.mh_type_id == site.site_mt_id)
+                                && let Some(plan) = cached.plan
+                                && raw_args_slice.len() == plan.param_count() + 1
+                            {
+                                if crate::perf_profile::is_enabled() {
+                                    crate::perf_profile::record_invoke_mega_hit();
+                                }
+                                return super::mh_plan::execute_mh_plan(
                                     jit_ctx,
                                     vm_ctx,
-                                    bci,
-                                    crate::JavaError::ClassCastException {
-                                        source_class_name: src_name,
-                                        target_class_name: target.name().replace('/', "."),
-                                    }
-                                    .into(),
+                                    &plan,
+                                    &raw_args_slice[1..],
                                 );
-                                return 0;
                             }
                         }
-                        return ret as i64;
                     }
-                }
-            }
-
-            // Fast synchronous dispatch for `MethodHandle.{invokeExact, invokeBasic}` via cached
-            // `MhPlan` keyed by `MethodHandle` 48-bit monotonic `ObjectId`.
-            if !ic_ptr.is_null()
-                && let Some(&raw_recv) = raw_args_slice.first()
-                && raw_recv != 0
-                && let Some((is_exact, site_mt_id)) = ic_table.lookup_mh_site(ic_ptr as usize)
-                && let Some(compiler) = vm_ctx.vm.compiler()
-            {
-                // SAFETY: `raw_recv` is non-null and rooted by the caller's ShadowFrame.
-                let mh_id = unsafe {
-                    vm_ctx
-                        .gc
-                        .flat_object_identity(raw_recv as usize as *mut ObjectHeader)
-                }
-                .to_i64()
-                .cast_unsigned();
-                if let Some(cached) = compiler.lookup_mh_plan(mh_id)
-                    && (!is_exact || cached.mh_type_id == site_mt_id)
-                    && let Some(plan) = cached.plan
-                    && raw_args_slice.len() == plan.param_count() + 1
-                {
-                    if crate::perf_profile::is_enabled() {
-                        crate::perf_profile::record_invoke_mega_hit();
-                    }
-                    return super::mh_plan::execute_mh_plan(
-                        jit_ctx,
-                        vm_ctx,
-                        &plan,
-                        &raw_args_slice[1..],
-                    );
+                    _ => {}
                 }
             }
 
@@ -634,6 +653,7 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                                         &param_types_for_mh,
                                         ret_type.as_ref(),
                                         false,
+                                        true,
                                     )
                                     .await
                                     .ok()
@@ -846,22 +866,17 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                     mark_slow_only,
                 }) => {
                     if let Some((is_exact, site_mt_id)) = promoted_mh_site
-                        && !ic_ptr.is_null()
+                        && let Some(ic) = ic_opt
                     {
-                        let _ = ic_table.insert_mh_site(
-                            call_epoch,
-                            ic_ptr as usize,
-                            is_exact,
-                            site_mt_id,
-                        );
+                        let _ = ic_table.publish_mh_site(call_epoch, ic, is_exact, site_mt_id);
                     }
                     if let Some((vh_entry, vh_fn, vh_ret_cls)) = promoted_varhandle
-                        && !ic_ptr.is_null()
+                        && let Some(ic) = ic_opt
                     {
-                        let vh_addr = vh_entry.accessor_fn_ptr;
-                        let inserted = ic_table.insert_varhandle(
+                        let vh_addr = vh_entry.accessor_fn_ptr.load(Ordering::Relaxed);
+                        let inserted = ic_table.publish_varhandle(
                             call_epoch,
-                            ic_ptr as usize,
+                            ic,
                             vh_entry,
                             vh_fn,
                             vh_ret_cls.map(|c| c as Arc<dyn std::any::Any + Send + Sync>),
@@ -1017,7 +1032,7 @@ fn notify_call_ic_population(
                 compiler.register_reopt_candidate(&root_owner.class, &root_method);
             } else if !vm.configuration().batch_compilation()
                 || ristretto_jit::fast::FastCompiler::has_loop(root_method.definition())
-                || ic_table.bump_t1_ic_hits() >= 3
+                || ic_table.bump_t1_ic_hits() >= 6
             {
                 compiler.maybe_enqueue_tier2_from_ic(vm, &root_owner.class, &root_method);
             }
@@ -1282,12 +1297,19 @@ async fn try_resolve_varhandle_fast_entry(
     let ret_check_class_ptr = ret_check_class
         .as_ref()
         .map_or(0usize, |c| Arc::as_ptr(c) as usize);
+    let mut vh_flags = 0u32;
+    if allow_exact {
+        vh_flags |= VarHandleFastEntry::FLAG_ALLOW_EXACT;
+    }
+    if discard_return {
+        vh_flags |= VarHandleFastEntry::FLAG_DISCARD_RETURN;
+    }
     let entry = VarHandleFastEntry {
         recv_tid,
         exact_byte_offset,
-        accessor_fn_ptr: callee_fn.entry_point_addr(),
-        discard_return,
-        allow_exact,
+        flags: vh_flags,
+        _pad: 0,
+        accessor_fn_ptr: AtomicUsize::new(callee_fn.entry_point_addr()),
         ret_check_class_ptr,
     };
     Some((entry, callee_fn, ret_check_class))

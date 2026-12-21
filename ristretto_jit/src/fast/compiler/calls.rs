@@ -21,7 +21,7 @@ use crate::control_flow_graph::{self, StackType};
 use crate::fast::abi::{
     AbiLayout, CallIc, CallIcMega, CallIcMegaEntry, CallIcPic, DeoptFrameDesc, DeoptReason,
     DeoptSite, FastIcTable, FastJitContext, FastValueKind, FlatHeapAbi, IndyIc, MAX_REG_ARGS,
-    PIC_ENTRIES, header_bits,
+    PIC_ENTRIES, VarHandleFastEntry, header_bits,
 };
 use crate::fast::wasm_backend::CompileTarget;
 use crate::instruction::{CallTarget, call_signature};
@@ -37,6 +37,58 @@ use ristretto_classfile::{ClassFile, FieldType, Method, MethodAccessFlags};
 use std::any::Any;
 use std::rc::Rc;
 use std::sync::Arc;
+
+fn is_varhandle_polymorphic_call(
+    pool: &ristretto_classfile::ConstantPool<'_>,
+    cp_idx: u16,
+) -> Option<bool> {
+    let (cls_idx, nat_idx) = pool.try_get_method_ref(cp_idx).ok()?;
+    let cls_name = pool.try_get_class(*cls_idx).ok()?;
+    if cls_name.as_bytes() != b"java/lang/invoke/VarHandle" {
+        return None;
+    }
+    let (name_idx, desc_idx) = pool.try_get_name_and_type(*nat_idx).ok()?;
+    let name = pool.try_get_utf8(*name_idx).ok()?.as_bytes();
+    let is_poly = matches!(
+        name,
+        b"get"
+            | b"set"
+            | b"getVolatile"
+            | b"setVolatile"
+            | b"getAcquire"
+            | b"setRelease"
+            | b"getOpaque"
+            | b"setOpaque"
+            | b"compareAndSet"
+            | b"compareAndExchange"
+            | b"compareAndExchangeAcquire"
+            | b"compareAndExchangeRelease"
+            | b"weakCompareAndSetPlain"
+            | b"weakCompareAndSet"
+            | b"weakCompareAndSetAcquire"
+            | b"weakCompareAndSetRelease"
+            | b"getAndSet"
+            | b"getAndSetAcquire"
+            | b"getAndSetRelease"
+            | b"getAndAdd"
+            | b"getAndAddAcquire"
+            | b"getAndAddRelease"
+            | b"getAndBitwiseOr"
+            | b"getAndBitwiseOrRelease"
+            | b"getAndBitwiseOrAcquire"
+            | b"getAndBitwiseAnd"
+            | b"getAndBitwiseAndRelease"
+            | b"getAndBitwiseAndAcquire"
+            | b"getAndBitwiseXor"
+            | b"getAndBitwiseXorRelease"
+            | b"getAndBitwiseXorAcquire"
+    );
+    if !is_poly {
+        return None;
+    }
+    let desc = pool.try_get_utf8(*desc_idx).ok()?.as_bytes();
+    Some(desc.ends_with(b")V"))
+}
 
 fn emit_call_ic_dispatch(
     emit: &mut EmitCtx<'_>,
@@ -68,6 +120,131 @@ fn emit_call_ic_dispatch(
         CallTarget::Virtual(_) | CallTarget::Interface(_, _) => {
             let recv = recv_val.ok_or_else(|| InternalError("missing call receiver".to_owned()))?;
             let (cp_idx, _, kind_code) = call_target_info(target);
+            if matches!(target, CallTarget::Virtual(_))
+                && let Some(is_void_ret) = is_varhandle_polymorphic_call(emit.constant_pool, cp_idx)
+            {
+                // Inline zero-FFI Cranelift fast path for polymorphic `VarHandle.*` sites whose
+                // accessor requires no return-type cast (`CallIc::VARHANDLE_FAST`).
+                let state = builder
+                    .ins()
+                    .atomic_load(types::I32, MemFlagsData::trusted(), ic_ptr);
+                let is_vh = builder.ins().icmp_imm_s(
+                    IntCC::Equal,
+                    state,
+                    i64::from(CallIc::VARHANDLE_FAST),
+                );
+                let vh_block = mk_block(builder);
+                builder.ins().brif(is_vh, vh_block, &[], slow_block, &[]);
+                builder.seal_block(vh_block);
+
+                builder.switch_to_block(vh_block);
+                if known_actual_tid.is_none() {
+                    emit.emit_null_check(builder, locals, refs, recv, bci)?;
+                }
+                let mega_ptr_addr = builder
+                    .ins()
+                    .iadd_imm_s(ic_ptr, i64::from(emit.abi.call_ic_mega_ptr));
+                let vh_ptr = builder.ins().atomic_load(
+                    emit.ptr_type,
+                    MemFlagsData::trusted(),
+                    mega_ptr_addr,
+                );
+                let vh_valid = mk_block(builder);
+                builder.ins().brif(vh_ptr, vh_valid, &[], slow_block, &[]);
+                builder.seal_block(vh_valid);
+
+                builder.switch_to_block(vh_valid);
+                let actual_tid = known_actual_tid.unwrap_or_else(|| {
+                    builder.ins().load(
+                        types::I32,
+                        MemFlagsData::trusted().with_readonly(true),
+                        recv,
+                        emit.heap.type_id_offset as i32,
+                    )
+                });
+                let expected_tid = builder.ins().load(
+                    types::I32,
+                    MemFlagsData::trusted().with_readonly(true),
+                    vh_ptr,
+                    VarHandleFastEntry::RECV_TID_OFFSET,
+                );
+                let tid_ok = builder.ins().icmp(IntCC::Equal, actual_tid, expected_tid);
+                let check_exact = mk_block(builder);
+                builder
+                    .ins()
+                    .brif(tid_ok, check_exact, &[], slow_block, &[]);
+                builder.seal_block(check_exact);
+
+                builder.switch_to_block(check_exact);
+                let flags = builder.ins().load(
+                    types::I32,
+                    MemFlagsData::trusted().with_readonly(true),
+                    vh_ptr,
+                    VarHandleFastEntry::FLAGS_OFFSET,
+                );
+                let allow_exact = builder
+                    .ins()
+                    .band_imm_s(flags, i64::from(VarHandleFastEntry::FLAG_ALLOW_EXACT));
+                let exact_chk_blk = mk_block(builder);
+                let call_vh_blk = mk_block(builder);
+                builder
+                    .ins()
+                    .brif(allow_exact, call_vh_blk, &[], exact_chk_blk, &[]);
+                builder.seal_block(exact_chk_blk);
+
+                builder.switch_to_block(exact_chk_blk);
+                let exact_off32 = builder.ins().load(
+                    types::I32,
+                    MemFlagsData::trusted().with_readonly(true),
+                    vh_ptr,
+                    VarHandleFastEntry::EXACT_BYTE_OFFSET_OFFSET,
+                );
+                let exact_off = i32_to_ptr_unsigned(builder, emit.ptr_type, exact_off32);
+                let exact_addr = builder.ins().iadd(recv, exact_off);
+                let is_exact = builder
+                    .ins()
+                    .load(types::I8, MemFlagsData::trusted(), exact_addr, 0);
+                builder
+                    .ins()
+                    .brif(is_exact, slow_block, &[], call_vh_blk, &[]);
+                builder.seal_block(call_vh_blk);
+
+                builder.switch_to_block(call_vh_blk);
+                let fn_addr = builder
+                    .ins()
+                    .iadd_imm_s(vh_ptr, i64::from(VarHandleFastEntry::ACCESSOR_FN_PTR_OFFSET));
+                let fn_ptr =
+                    builder
+                        .ins()
+                        .atomic_load(emit.ptr_type, MemFlagsData::trusted(), fn_addr);
+                let fn_ok_blk = mk_block(builder);
+                builder.ins().brif(fn_ptr, fn_ok_blk, &[], slow_block, &[]);
+                builder.seal_block(fn_ok_blk);
+
+                builder.switch_to_block(fn_ok_blk);
+                let leaf_state = if is_leaf {
+                    emit.shadow.spill_and_link_for_call(
+                        builder,
+                        locals,
+                        refs,
+                        ref_args,
+                        bci,
+                        emit.helpers.throw_stack_overflow,
+                        emit.epilogue_block,
+                    )?
+                } else {
+                    None
+                };
+                let ret = emit_direct_call_indirect(emit, builder, fn_ptr, raw_args)?;
+                emit.shadow.unlink_for_call(builder, leaf_state);
+                emit.emit_pending_exception_check(builder, bci);
+                let out = if is_void_ret {
+                    builder.ins().iconst(types::I64, 0)
+                } else {
+                    ret
+                };
+                builder.ins().jump(done_block, &[BlockArg::Value(out)]);
+            } else {
             let is_direct_only =
                 emit.inliner
                     .is_direct_virtual_call(emit.declaring_class_ptr, kind_code, cp_idx);
@@ -531,6 +708,7 @@ fn emit_call_ic_dispatch(
                 emit.shadow.unlink_for_call(builder, leaf_state);
                 emit.emit_pending_exception_check(builder, bci);
                 builder.ins().jump(done_block, &[BlockArg::Value(ret)]);
+            }
             }
         }
         CallTarget::Special(_) => {

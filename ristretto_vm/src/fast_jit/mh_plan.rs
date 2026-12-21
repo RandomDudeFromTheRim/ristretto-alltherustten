@@ -31,11 +31,13 @@ use crate::{Thread, VM, flat_fast};
 use ristretto_classfile::{
     BaseType, ClassAccessFlags, FieldAccessFlags, FieldType, MethodAccessFlags, ReferenceKind,
 };
-use ristretto_classloader::gc_object::{flat_read_field_raw, flat_write_field_raw};
+use ristretto_classloader::gc_object::{
+    flat_read_field_raw, flat_write_field_raw, primitive_array_class_name,
+};
 use ristretto_classloader::{
     Class, FlatFieldKind, GcObject, RawFieldValue, StaticFieldStorage, Value,
 };
-use ristretto_gc::{GarbageCollector, HeapRef, ObjectHeader};
+use ristretto_gc::{GarbageCollector, HeapRef, ObjectHeader, TYPE_ID_DOUBLE_ARRAY};
 use ristretto_intrinsics::java::lang::invoke::methodhandlenatives::MemberNameFlags;
 use ristretto_jit::fast::{FastFunction, FastJitContext, FastShadowFrame, FastValueKind};
 use std::future::Future;
@@ -148,6 +150,14 @@ enum MhOp {
         dst: u8,
         dst_is_object: bool,
         storage: Arc<StaticFieldStorage>,
+        kind: FlatFieldKind,
+        is_volatile: bool,
+    },
+    /// Write an already-initialized static field (with optional reference value-type check).
+    PutStaticField {
+        val_reg: u8,
+        storage: Arc<StaticFieldStorage>,
+        val_check_class: Option<Arc<Class>>,
         kind: FlatFieldKind,
         is_volatile: bool,
     },
@@ -274,8 +284,7 @@ pub(super) fn execute_mh_plan(
                     } else if *is_final_non_array {
                         false
                     } else {
-                        flat_fast::header_class_ref(vm_ctx.gc, href)
-                            .is_some_and(|obj_cls| is_instance_of_sync(obj_cls, target_class))
+                        is_heap_ref_instance_of_sync(vm_ctx.gc, href, tid, target_class)
                     }
                 };
                 if let Some(slot) = regs.get_mut(usize::from(*dst)) {
@@ -297,8 +306,7 @@ pub(super) fn execute_mh_plan(
                     } else if *is_final_non_array {
                         false
                     } else {
-                        flat_fast::header_class_ref(vm_ctx.gc, href)
-                            .is_some_and(|obj_cls| is_instance_of_sync(obj_cls, target_class))
+                        is_heap_ref_instance_of_sync(vm_ctx.gc, href, tid, target_class)
                     };
                     if !ok {
                         return record_plan_error(
@@ -415,8 +423,8 @@ pub(super) fn execute_mh_plan(
                     && val_bits != 0
                 {
                     let vhref = HeapRef(val_bits as usize as *mut ObjectHeader);
-                    let ok = flat_fast::header_class_ref(vm_ctx.gc, vhref)
-                        .is_some_and(|vcls| is_instance_of_sync(vcls, target_cls));
+                    let vtid = flat_fast::header_type_id(vhref);
+                    let ok = is_heap_ref_instance_of_sync(vm_ctx.gc, vhref, vtid, target_cls);
                     if !ok {
                         return record_plan_error(
                             jit_ctx,
@@ -538,6 +546,83 @@ pub(super) fn execute_mh_plan(
                             HeapRef(encoded as usize as *mut ObjectHeader),
                         )
                     };
+                }
+            }
+            MhOp::PutStaticField {
+                val_reg,
+                storage,
+                val_check_class,
+                kind,
+                is_volatile,
+            } => {
+                let val_bits = regs.get(usize::from(*val_reg)).copied().unwrap_or(0);
+                if let Some(target_cls) = val_check_class
+                    && val_bits != 0
+                {
+                    let vhref = HeapRef(val_bits as usize as *mut ObjectHeader);
+                    let vtid = flat_fast::header_type_id(vhref);
+                    let ok = is_heap_ref_instance_of_sync(vm_ctx.gc, vhref, vtid, target_cls);
+                    if !ok {
+                        return record_plan_error(
+                            jit_ctx,
+                            vm_ctx,
+                            ClassCastException {
+                                source_class_name: flat_fast::header_class_ref(vm_ctx.gc, vhref)
+                                    .map_or_else(|| "Object".to_owned(), |c| c.name().to_owned()),
+                                target_class_name: target_cls.name().to_owned(),
+                            }
+                            .into(),
+                        );
+                    }
+                }
+                match kind {
+                    FlatFieldKind::Boolean => {
+                        storage.store_primitive_raw(
+                            u64::from((val_bits as i32) & 1 != 0),
+                            *is_volatile,
+                        );
+                    }
+                    FlatFieldKind::Byte => {
+                        storage.store_primitive_raw(
+                            i64::from((val_bits as i32) as i8) as u64,
+                            *is_volatile,
+                        );
+                    }
+                    FlatFieldKind::Char => {
+                        storage.store_primitive_raw(
+                            u64::from((val_bits as i32) as u16),
+                            *is_volatile,
+                        );
+                    }
+                    FlatFieldKind::Short => {
+                        storage.store_primitive_raw(
+                            i64::from((val_bits as i32) as i16) as u64,
+                            *is_volatile,
+                        );
+                    }
+                    FlatFieldKind::Int => {
+                        storage.store_primitive_raw(i64::from(val_bits as i32) as u64, *is_volatile);
+                    }
+                    FlatFieldKind::Float => {
+                        storage.store_primitive_raw(u64::from(val_bits as u32), *is_volatile);
+                    }
+                    FlatFieldKind::Long | FlatFieldKind::Double => {
+                        storage.store_primitive_raw(val_bits, *is_volatile);
+                    }
+                    FlatFieldKind::Reference => {
+                        let new_val = if val_bits == 0 {
+                            Value::Object(None)
+                        } else {
+                            Value::Object(GcObject::from_heap_ref_rooted(
+                                vm_ctx.gc,
+                                HeapRef(val_bits as usize as *mut ObjectHeader),
+                            ))
+                        };
+                        let mut guard = storage
+                            .write()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        *guard = new_val;
+                    }
                 }
             }
             MhOp::CallFast {
@@ -677,6 +762,33 @@ fn is_subclass_of_sync(obj_cls: &Class, target: &Arc<Class>) -> bool {
     false
 }
 
+fn is_heap_ref_instance_of_sync(
+    gc: &Arc<GarbageCollector>,
+    href: HeapRef,
+    tid: u32,
+    target: &Arc<Class>,
+) -> bool {
+    if target.name() == "java/lang/Object" {
+        return true;
+    }
+    if tid <= TYPE_ID_DOUBLE_ARRAY {
+        return primitive_array_class_name(tid).is_some_and(|p| {
+            target.name() == p
+                || matches!(
+                    target.name(),
+                    "java/lang/Object" | "java/lang/Cloneable" | "java/io/Serializable"
+                )
+        });
+    }
+    flat_fast::header_class_ref(gc, href).is_some_and(|obj_cls| {
+        if target.is_array() || obj_cls.is_array() {
+            ristretto_types::try_is_assignable_from_sync(target, obj_cls).unwrap_or(false)
+        } else {
+            is_instance_of_sync(obj_cls, target)
+        }
+    })
+}
+
 fn is_instance_of_sync(obj_cls: &Class, target: &Arc<Class>) -> bool {
     if std::ptr::eq(obj_cls, target.as_ref()) || target.name() == "java/lang/Object" {
         return true;
@@ -725,6 +837,7 @@ struct PlanBuilder<'a> {
     thread: &'a Arc<Thread>,
     gc: &'a Arc<GarbageCollector>,
     caller_unloadable: bool,
+    allow_unloadable_classes: bool,
     next_reg: usize,
     ops: Vec<MhOp>,
     retained_objects: Vec<GcObject>,
@@ -737,6 +850,7 @@ impl<'a> PlanBuilder<'a> {
         thread: &'a Arc<Thread>,
         gc: &'a Arc<GarbageCollector>,
         caller_unloadable: bool,
+        allow_unloadable_classes: bool,
         param_count: usize,
     ) -> Self {
         Self {
@@ -744,6 +858,7 @@ impl<'a> PlanBuilder<'a> {
             thread,
             gc,
             caller_unloadable,
+            allow_unloadable_classes,
             next_reg: param_count,
             ops: Vec::new(),
             retained_objects: Vec::new(),
@@ -770,7 +885,7 @@ impl<'a> PlanBuilder<'a> {
     }
 
     fn retain_class(&mut self, class: &Arc<Class>) -> bool {
-        if !self.caller_unloadable && class.is_unloadable() {
+        if !self.caller_unloadable && !self.allow_unloadable_classes && class.is_unloadable() {
             return false;
         }
         if !self.retained_classes.iter().any(|c| Arc::ptr_eq(c, class)) {
@@ -1056,12 +1171,28 @@ impl<'a> PlanBuilder<'a> {
                     else {
                         return Ok(None);
                     };
-                    if vc.is_array() || !self.retain_class(&vc) {
+                    if !self.retain_class(&vc) {
                         return Ok(None);
                     }
                     Some(vc)
                 }
-                FieldType::Array(_) => return Ok(None),
+                ft @ FieldType::Array(_) => {
+                    let desc_str = ft.descriptor();
+                    let arr_name = ristretto_classfile::JavaStr::cow_from_str(&desc_str);
+                    let Ok(vc) = crate::instruction::resolve_symbolic_class(
+                        self.thread,
+                        &declaring_class,
+                        &arr_name,
+                    )
+                    .await
+                    else {
+                        return Ok(None);
+                    };
+                    if !self.retain_class(&vc) {
+                        return Ok(None);
+                    }
+                    Some(vc)
+                }
                 _ => None,
             };
             let (Some(obj_arg), Some(val_arg)) = (args.first(), args.get(1)) else {
@@ -1133,6 +1264,82 @@ impl<'a> PlanBuilder<'a> {
                 reg: dst,
                 kind: dst_kind,
             }));
+        }
+
+        // 2b. Static field write (only when declaring class is already initialized).
+        if ref_kind == ReferenceKind::PutStatic {
+            if args.len() != 1 || is_holder_class(&target_class_name) {
+                return Ok(None);
+            }
+            let Some((declaring_class, field)) = target_class.resolve_field(&member_name, None)?
+            else {
+                return Ok(None);
+            };
+            if !field.access_flags().contains(FieldAccessFlags::STATIC)
+                || !declaring_class.is_initialized()?
+                || !self.retain_class(&declaring_class)
+            {
+                return Ok(None);
+            }
+            let slot = declaring_class.field_storage_slot(&field)?;
+            let storage = declaring_class.static_storage(slot)?;
+            let kind = FlatFieldKind::from_field_type(field.field_type());
+            let is_volatile = field.access_flags().contains(FieldAccessFlags::VOLATILE);
+            let val_check_class = match field.field_type() {
+                FieldType::Object(cls_name) if cls_name != "java/lang/Object" => {
+                    let Ok(vc) = crate::instruction::resolve_symbolic_class(
+                        self.thread,
+                        &declaring_class,
+                        cls_name,
+                    )
+                    .await
+                    else {
+                        return Ok(None);
+                    };
+                    if !self.retain_class(&vc) {
+                        return Ok(None);
+                    }
+                    Some(vc)
+                }
+                ft @ FieldType::Array(_) => {
+                    let desc_str = ft.descriptor();
+                    let arr_name = ristretto_classfile::JavaStr::cow_from_str(&desc_str);
+                    let Ok(vc) = crate::instruction::resolve_symbolic_class(
+                        self.thread,
+                        &declaring_class,
+                        &arr_name,
+                    )
+                    .await
+                    else {
+                        return Ok(None);
+                    };
+                    if !self.retain_class(&vc) {
+                        return Ok(None);
+                    }
+                    Some(vc)
+                }
+                _ => None,
+            };
+            let Some(val_arg) = args.first() else {
+                return Ok(None);
+            };
+            let val_kind = flat_field_to_fast_value_kind(kind);
+            let Some(val_reg) = self.materialize_val(val_arg, val_kind) else {
+                return Ok(None);
+            };
+            if self
+                .push_op(MhOp::PutStaticField {
+                    val_reg,
+                    storage,
+                    val_check_class,
+                    kind,
+                    is_volatile,
+                })
+                .is_none()
+            {
+                return Ok(None);
+            }
+            return Ok(Some(PlanVal::Void));
         }
 
         // 3. MethodHandle internal helpers encountered inside LambdaForms.
@@ -1207,7 +1414,8 @@ impl<'a> PlanBuilder<'a> {
             }
         }
 
-        if target_class_name == "java/lang/invoke/DirectMethodHandle" && member_name == "checkBase"
+        if target_class_name == "java/lang/invoke/DirectMethodHandle"
+            && matches!(member_name.as_str(), "checkBase" | "nullCheck")
         {
             let Some(obj_val) = args.first() else {
                 return Ok(None);
@@ -1240,7 +1448,7 @@ impl<'a> PlanBuilder<'a> {
             else {
                 return Ok(None);
             };
-            if check_class.is_primitive() || check_class.is_array() {
+            if check_class.is_primitive() {
                 return Ok(None);
             }
             if !self.retain_class(&check_class) {
@@ -1810,6 +2018,7 @@ pub(super) async fn try_build_mh_plan(
     param_types: &[FieldType],
     ret_type: Option<&FieldType>,
     caller_unloadable: bool,
+    allow_unloadable_classes: bool,
 ) -> crate::Result<Option<Arc<MhPlan>>> {
     if param_types.len() > MAX_PLAN_REGS {
         return Ok(None);
@@ -1824,7 +2033,14 @@ pub(super) async fn try_build_mh_plan(
     }
     let return_kind = ret_type.map_or(FastValueKind::Void, field_type_to_fast_kind);
 
-    let mut builder = PlanBuilder::new(vm, thread, gc, caller_unloadable, param_types.len());
+    let mut builder = PlanBuilder::new(
+        vm,
+        thread,
+        gc,
+        caller_unloadable,
+        allow_unloadable_classes,
+        param_types.len(),
+    );
     let Some(result_val) = builder
         .lower_method_handle(target_mh, &initial_args, 0, false)
         .await?
@@ -1885,7 +2101,14 @@ pub(super) async fn try_compile_mh_plan_fast(
     }
     let return_kind = ret_type.map_or(FastValueKind::Void, field_type_to_fast_kind);
 
-    let mut builder = PlanBuilder::new(vm, thread, gc, caller_unloadable, param_types.len());
+    let mut builder = PlanBuilder::new(
+        vm,
+        thread,
+        gc,
+        caller_unloadable,
+        caller_unloadable,
+        param_types.len(),
+    );
     let Some(result_val) = builder
         .lower_method_handle(target_mh, &initial_args, 0, false)
         .await?

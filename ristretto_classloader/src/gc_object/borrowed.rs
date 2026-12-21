@@ -282,6 +282,20 @@ impl<'a> BorrowedObject<'a> {
         Some(GcObject::from_owned_root(self.collector, dst, slot))
     }
 
+    /// Zero-root fast synchronous shallow clone returning a raw header inside [`BorrowedReturn`].
+    #[inline]
+    #[must_use]
+    pub fn try_clone_fast_raw(self) -> Option<BorrowedReturn> {
+        // SAFETY: `self.header` is live and rooted by caller's frame for `'a`, and the returned
+        // `PinnedHeader` is immediately consumed by Fast-JIT or rooted by `into_opt_value` before
+        // any safepoint.
+        let dst = unsafe {
+            self.collector
+                .try_alloc_flat_clone_fast_unrooted(HeapRef(self.header))?
+        };
+        Some(BorrowedReturn::PinnedHeader(dst))
+    }
+
     /// Returns the total payload byte length if this object is a flat primitive array.
     #[inline]
     #[must_use]

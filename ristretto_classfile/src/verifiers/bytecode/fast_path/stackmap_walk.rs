@@ -95,13 +95,17 @@ impl<C: VerificationContext> FastPathVerifier<'_, C> {
             self.log_pre_instruction_frame(offset, &current_frame);
             let instruction = self.instruction_at(index)?;
 
-            let (next_frame, falls_through) =
-                self.execute_instruction_step(offset, index, instruction, &current_frame, state)?;
+            let falls_through = self.execute_instruction_step(
+                offset,
+                index,
+                instruction,
+                &mut current_frame,
+                state,
+            )?;
 
             if !falls_through {
                 break;
             }
-            current_frame = next_frame;
             index += 1;
         }
 
@@ -132,52 +136,77 @@ impl<C: VerificationContext> FastPathVerifier<'_, C> {
         offset: u16,
         index: usize,
         instruction: &Instruction,
-        current_frame: &Frame,
+        current_frame: &mut Frame,
         state: &mut StackMapWorkState,
-    ) -> Result<(Frame, bool)> {
+    ) -> Result<bool> {
         let next_offset = self.next_offset(index);
-        let (next_frame, successors, falls_through) =
-            self.execute_instruction(offset, index, instruction, current_frame.clone())?;
+        let pre_exception_frame = if !self.exception_table.is_empty()
+            && self
+                .exception_table
+                .iter()
+                .any(|h| h.range_pc.contains(&offset))
+        {
+            Some(current_frame.clone())
+        } else {
+            None
+        };
 
-        self.process_exception_handlers(
+        let mut single_target: Option<u16> = None;
+        let mut extra_targets: Vec<u16> = Vec::new();
+        let falls_through = self.execute_instruction_in_place(
             offset,
+            index,
+            instruction,
             current_frame,
-            &mut state.anchor_states,
-            &mut state.worklist,
+            |target| {
+                if single_target.is_none() {
+                    single_target = Some(target);
+                } else {
+                    extra_targets.push(target);
+                }
+                Ok(())
+            },
         )?;
-        self.queue_successors(&successors, next_offset, falls_through, &next_frame, state)?;
 
-        Ok((next_frame, falls_through))
+        if let Some(exc_frame) = pre_exception_frame.as_ref() {
+            self.process_exception_handlers(
+                offset,
+                exc_frame,
+                &mut state.anchor_states,
+                &mut state.worklist,
+            )?;
+        }
+        if let Some(target) = single_target {
+            if !(target == next_offset && falls_through) {
+                self.queue_single_successor(target, current_frame, state)?;
+            }
+            for target in extra_targets {
+                if !(target == next_offset && falls_through) {
+                    self.queue_single_successor(target, current_frame, state)?;
+                }
+            }
+        }
+
+        Ok(falls_through)
     }
 
-    fn queue_successors(
+    fn queue_single_successor(
         &self,
-        successors: &[u16],
-        next_offset: u16,
-        falls_through: bool,
+        succ_offset: u16,
         next_frame: &Frame,
         state: &mut StackMapWorkState,
     ) -> Result<()> {
-        for succ_offset in successors {
-            if *succ_offset == next_offset && falls_through {
-                continue;
-            }
-            let succ_index = self
-                .code_info
-                .index_at(*succ_offset)
-                .ok_or_else(|| VerifyError::VerifyError("Invalid successor".to_string()))?;
-            let changed = self.handle_successor(
-                succ_index,
-                *succ_offset,
-                next_frame,
-                &mut state.anchor_states,
-            )?;
-            if changed {
-                Self::reset_visited(&mut state.visited, succ_index)?;
-            }
-            if !Self::is_visited(&state.visited, succ_index, "successor")? {
-                state.worklist.push(succ_index);
-            }
+        let succ_index = self
+            .code_info
+            .index_at(succ_offset)
+            .ok_or_else(|| VerifyError::VerifyError("Invalid successor".to_string()))?;
+        let changed =
+            self.handle_successor(succ_index, succ_offset, next_frame, &mut state.anchor_states)?;
+        if changed {
+            Self::reset_visited(&mut state.visited, succ_index)?;
+        }
+        if !Self::is_visited(&state.visited, succ_index, "successor")? {
+            state.worklist.push(succ_index);
         }
         Ok(())
     }
@@ -254,11 +283,15 @@ impl<C: VerificationContext> FastPathVerifier<'_, C> {
             VerifyError::VerifyError(format!("Invalid successor index {succ_index}"))
         })?;
         if let Some(decoded) = self.stack_map_table.get(succ_offset) {
-            let expected = self
-                .stack_map_table
-                .to_frame(decoded, self.max_locals, self.max_stack);
-            self.validate_frame_compatibility(next_frame, &expected, succ_offset)?;
-            *anchor_state = Some(expected);
+            if let Some(expected) = anchor_state.as_ref() {
+                self.validate_frame_compatibility(next_frame, expected, succ_offset)?;
+            } else {
+                let expected = self
+                    .stack_map_table
+                    .to_frame(decoded, self.max_locals, self.max_stack);
+                self.validate_frame_compatibility(next_frame, &expected, succ_offset)?;
+                *anchor_state = Some(expected);
+            }
         } else if self.is_merge_point(succ_offset) {
             // Merge point without StackMapTable frame
             if !self.allows_inference_fallback() {

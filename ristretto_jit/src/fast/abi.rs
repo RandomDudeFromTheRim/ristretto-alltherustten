@@ -611,7 +611,7 @@ impl StaticIc {
 }
 
 /// Number of inline positive subtype cache slots per [`TypeCheckIc`] (`checkcast`/`instanceof`).
-pub const TYPE_CHECK_CACHE_LEN: usize = 6;
+pub const TYPE_CHECK_CACHE_LEN: usize = 8;
 
 /// Number of negative concrete `type_id` cache slots per [`TypeCheckIc`] (`instanceof`).
 pub const TYPE_CHECK_NEG_CACHE_LEN: usize = 4;
@@ -653,6 +653,13 @@ impl TypeCheckIc {
     #[must_use]
     pub const fn pos_tid_offset(slot: usize) -> i32 {
         (offset_of!(Self, pos_tids) + slot * size_of::<AtomicU32>()) as i32
+    }
+
+    /// Byte offset of `neg_tids[slot]`.
+    #[inline]
+    #[must_use]
+    pub const fn neg_tid_offset(slot: usize) -> i32 {
+        (offset_of!(Self, neg_tids) + slot * size_of::<AtomicU32>()) as i32
     }
 
     /// Records a verified positive concrete `type_id` into the first free `pos_tids` slot.
@@ -1023,6 +1030,12 @@ impl CallIc {
     pub const MEGAMORPHIC: u32 = 5;
     /// The compiled caller can enter the embedded bytecode until its call sites are invalidated.
     pub const INLINED: u32 = 6;
+    /// Polymorphic `VarHandle` direct accessor fast path (`mega_ptr -> VarHandleFastEntry`, no return-type cast needed).
+    pub const VARHANDLE_FAST: u32 = 7;
+    /// Polymorphic `VarHandle` fast path requiring return-type cast check (`mega_ptr -> VarHandleFastEntry`).
+    pub const VARHANDLE_CHECKED: u32 = 8;
+    /// Polymorphic `MethodHandle.{invokeExact, invokeBasic}` site (`mega_ptr -> MhSiteFastEntry`).
+    pub const MH_SITE_FAST: u32 = 9;
     /// Flag bit indicating this `CallIc` is the fallback miss site of a speculatively guarded
     /// virtual/interface inline (as opposed to an ordinary uninlined call site).
     pub const FLAG_GUARDED_MISS: u32 = 1 << 0;
@@ -1438,23 +1451,63 @@ pub struct DeoptSite {
 
 /// Cached synchronous fast-dispatch descriptor for a polymorphic `java/lang/invoke/VarHandle`
 /// call site, delegating directly to the JIT-compiled JDK `VarForm` static accessor method.
-#[derive(Clone, Copy, Debug)]
+///
+/// Pinned in `FastIcTable::owners` and published directly in `CallIc::mega_ptr` under
+/// `CallIc::VARHANDLE_FAST` (inline Cranelift dispatch when `ret_check_class_ptr == 0`) or
+/// `CallIc::VARHANDLE_CHECKED` (zero-lock synchronous FFI return-cast check).
+#[repr(C)]
+#[derive(Debug)]
 pub struct VarHandleFastEntry {
     /// Expected concrete `VarHandle` receiver `type_id` (e.g. `VarHandleReferences$FieldInstanceReadWrite`).
     pub recv_tid: u32,
     /// Byte offset of `java/lang/invoke/VarHandle.exact` (`boolean` field; fast path requires `0`).
     pub exact_byte_offset: u32,
-    /// Entry point address of the compiled static `VarForm` accessor `FastFunction`.
-    pub accessor_fn_ptr: usize,
-    /// If `true`, the call site has `void` return type and discards the accessor's return value.
-    pub discard_return: bool,
-    /// If `true`, `VarHandle.exact == true` is permitted without re-checking (sound for
-    /// `VarHandle` subclasses like `VarHandleByteArrayAs*` whose `accessModeType` is completely
-    /// fixed by `recv_tid` and already verified by the initial call at this site).
-    pub allow_exact: bool,
+    /// Bitflags (`FLAG_ALLOW_EXACT` | `FLAG_DISCARD_RETURN`).
+    pub flags: u32,
+    pub _pad: u32,
+    /// Entry point address of the compiled static `VarForm` accessor `FastFunction` (patched atomically on Tier-2 upgrade).
+    pub accessor_fn_ptr: AtomicUsize,
     /// Optional raw `Arc<Class>` pointer (retained in `FastIcTable::owners`) for synchronous
     /// reference return-type cast checking when the call site expects a narrower reference type.
     pub ret_check_class_ptr: usize,
+}
+
+impl VarHandleFastEntry {
+    /// If set, `VarHandle.exact == true` is permitted without re-checking.
+    pub const FLAG_ALLOW_EXACT: u32 = 1 << 0;
+    /// If set, the call site has `void` return type and discards the accessor's return value.
+    pub const FLAG_DISCARD_RETURN: u32 = 1 << 1;
+
+    pub const RECV_TID_OFFSET: i32 = offset_of!(Self, recv_tid) as i32;
+    pub const EXACT_BYTE_OFFSET_OFFSET: i32 = offset_of!(Self, exact_byte_offset) as i32;
+    pub const FLAGS_OFFSET: i32 = offset_of!(Self, flags) as i32;
+    pub const ACCESSOR_FN_PTR_OFFSET: i32 = offset_of!(Self, accessor_fn_ptr) as i32;
+
+    #[inline]
+    #[must_use]
+    pub fn allow_exact(&self) -> bool {
+        (self.flags & Self::FLAG_ALLOW_EXACT) != 0
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn discard_return(&self) -> bool {
+        (self.flags & Self::FLAG_DISCARD_RETURN) != 0
+    }
+}
+
+const _: () = assert!(VarHandleFastEntry::RECV_TID_OFFSET == 0);
+const _: () = assert!(VarHandleFastEntry::EXACT_BYTE_OFFSET_OFFSET == 4);
+const _: () = assert!(VarHandleFastEntry::FLAGS_OFFSET == 8);
+const _: () = assert!(VarHandleFastEntry::ACCESSOR_FN_PTR_OFFSET == 16);
+
+/// Pinned lock-free metadata for a `MethodHandle.{invokeExact, invokeBasic}` call site, stored in
+/// `CallIc::mega_ptr` under `CallIc::MH_SITE_FAST`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct MhSiteFastEntry {
+    pub is_exact: bool,
+    pub site_mt_id: u64,
 }
 
 /// Pinned inline-cache storage owned by a single [`FastFunction`].
@@ -1504,16 +1557,6 @@ pub struct FastIcTable {
     /// Synchronous dispatch cache for `CallIc::MEGAMORPHIC` sites mapping `(ic_addr, recv_tid) -> fn_ptr`.
     /// Cleared on [`Self::reset_calls`] under `call_epoch` fencing.
     megamorphic: RwLock<AHashMap<(usize, u32), usize>>,
-    /// Fast lock-free flag indicating whether `varhandles` contains any entries.
-    has_varhandles: std::sync::atomic::AtomicBool,
-    /// Synchronous dispatch cache for polymorphic `VarHandle` sites mapping `ic_addr -> entry`.
-    /// Cleared on [`Self::reset_calls`] under `call_epoch` fencing.
-    varhandles: RwLock<AHashMap<usize, VarHandleFastEntry>>,
-    /// Fast lock-free flag indicating whether `mh_sites` contains any entries.
-    has_mh_sites: std::sync::atomic::AtomicBool,
-    /// Cached `MethodHandle.{invokeExact, invokeBasic}` call-site metadata mapping
-    /// `ic_addr -> (is_invoke_exact, site_method_type_object_id)` for zero-async `MhPlan` dispatch.
-    mh_sites: RwLock<AHashMap<usize, (bool, u64)>>,
     owners: Mutex<Vec<Arc<dyn Any + Send + Sync>>>,
 }
 
@@ -1624,10 +1667,6 @@ impl FastIcTable {
             call_epoch: AtomicU64::new(0),
             has_megamorphic: std::sync::atomic::AtomicBool::new(false),
             megamorphic: RwLock::new(AHashMap::default()),
-            has_varhandles: std::sync::atomic::AtomicBool::new(false),
-            varhandles: RwLock::new(AHashMap::default()),
-            has_mh_sites: std::sync::atomic::AtomicBool::new(false),
-            mh_sites: RwLock::new(AHashMap::default()),
             owners: Mutex::new(Vec::new()),
         }
     }
@@ -2304,123 +2343,86 @@ impl FastIcTable {
                         self.update_megamorphic_locked(ic, old_fn_ptr, replacement);
                     }
                 }
+                CallIc::VARHANDLE_FAST | CallIc::VARHANDLE_CHECKED => {
+                    let vh_addr = ic.mega_ptr.load(Ordering::Acquire);
+                    if vh_addr == 0 {
+                        continue;
+                    }
+                    // SAFETY: `vh_addr` points to an `Arc<VarHandleFastEntry>` retained in `owners`.
+                    let entry = unsafe { &*(vh_addr as *const VarHandleFastEntry) };
+                    if entry.accessor_fn_ptr.load(Ordering::Acquire) != old_fn_ptr {
+                        continue;
+                    }
+                    let _lock = CallIcLockGuard::acquire(ic);
+                    let cur_state = ic.state.load(Ordering::Acquire);
+                    if matches!(cur_state, CallIc::VARHANDLE_FAST | CallIc::VARHANDLE_CHECKED)
+                        && ic.mega_ptr.load(Ordering::Acquire) == vh_addr
+                        && entry.accessor_fn_ptr.load(Ordering::Acquire) == old_fn_ptr
+                    {
+                        if let Some((new_fn_ptr, new_owner)) = replacement {
+                            self.retain_owner(Arc::clone(new_owner));
+                            entry.accessor_fn_ptr.store(new_fn_ptr, Ordering::Release);
+                        } else {
+                            ic.reset_locked();
+                        }
+                    }
+                }
                 _ => {}
             }
         }
-        if self.has_varhandles.load(Ordering::Acquire) {
-            let has_vh_match = {
-                let vh_read = self
-                    .varhandles
-                    .read()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                vh_read.values().any(|e| e.accessor_fn_ptr == old_fn_ptr)
-            };
-            if has_vh_match {
-                if let Some((new_fn_ptr, new_owner)) = replacement {
-                    let mut vh_guard = self
-                        .varhandles
-                        .write()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    let mut updated = false;
-                    for entry in vh_guard.values_mut() {
-                        if entry.accessor_fn_ptr == old_fn_ptr {
-                            entry.accessor_fn_ptr = new_fn_ptr;
-                            updated = true;
-                        }
-                    }
-                    drop(vh_guard);
-                    if updated {
-                        self.retain_owner(Arc::clone(new_owner));
-                    }
-                } else {
-                    self.varhandles
-                        .write()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .retain(|_, entry| entry.accessor_fn_ptr != old_fn_ptr);
-                }
-            }
-        }
     }
 
-    /// Looks up a cached synchronous `VarHandle` fast-dispatch entry for `ic_addr`.
-    #[inline]
-    #[must_use]
-    pub fn lookup_varhandle(&self, ic_addr: usize) -> Option<VarHandleFastEntry> {
-        if !self.has_varhandles.load(Ordering::Acquire) {
-            return None;
-        }
-        self.varhandles
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&ic_addr)
-            .copied()
-    }
-
-    /// Publishes a synchronous `VarHandle` fast-dispatch entry for `ic_addr` under `call_epoch`
-    /// fencing, retaining `owners` for the lifetime of this IC table.
-    pub fn insert_varhandle(
+    /// Publishes a synchronous `VarHandle` fast-dispatch entry directly on `ic` under `call_epoch`
+    /// fencing, retaining `callee_owner`, `ret_class_owner`, and the pinned `VarHandleFastEntry`
+    /// in `owners` for the lifetime of this IC table.
+    pub fn publish_varhandle(
         &self,
         expected_epoch: u64,
-        ic_addr: usize,
+        ic: &CallIc,
         entry: VarHandleFastEntry,
         callee_owner: Arc<dyn Any + Send + Sync>,
         ret_class_owner: Option<Arc<dyn Any + Send + Sync>>,
     ) -> bool {
-        if self.call_epoch.load(Ordering::Acquire) != expected_epoch {
+        let Some(_lock_guard) = self.begin_populate_call(ic, expected_epoch) else {
             return false;
-        }
+        };
+        let target_state = if entry.ret_check_class_ptr == 0 {
+            CallIc::VARHANDLE_FAST
+        } else {
+            CallIc::VARHANDLE_CHECKED
+        };
         self.retain_owner(callee_owner);
         if let Some(rc) = ret_class_owner {
             self.retain_owner(rc);
         }
-        let mut guard = self
-            .varhandles
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if self.call_epoch.load(Ordering::Acquire) != expected_epoch {
-            return false;
-        }
-        guard.insert(ic_addr, entry);
-        self.has_varhandles.store(true, Ordering::Release);
+        let arc_entry = Arc::new(entry);
+        let ptr = Arc::as_ptr(&arc_entry) as usize;
+        self.retain_owner(arc_entry);
+        ic.mega_ptr.store(ptr, Ordering::Release);
+        ic.state.store(target_state, Ordering::Release);
         true
     }
 
-    /// Looks up cached `MethodHandle.{invokeExact, invokeBasic}` call-site metadata
-    /// `(is_invoke_exact, site_method_type_object_id)` for `ic_addr`.
-    #[inline]
-    #[must_use]
-    pub fn lookup_mh_site(&self, ic_addr: usize) -> Option<(bool, u64)> {
-        if !self.has_mh_sites.load(Ordering::Acquire) {
-            return None;
-        }
-        self.mh_sites
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&ic_addr)
-            .copied()
-    }
-
-    /// Caches `MethodHandle.{invokeExact, invokeBasic}` call-site metadata for `ic_addr` under
-    /// `call_epoch` fencing.
-    pub fn insert_mh_site(
+    /// Publishes lock-free `MethodHandle.{invokeExact, invokeBasic}` call-site metadata directly
+    /// on `ic` under `call_epoch` fencing.
+    pub fn publish_mh_site(
         &self,
         expected_epoch: u64,
-        ic_addr: usize,
-        is_invoke_exact: bool,
+        ic: &CallIc,
+        is_exact: bool,
         site_mt_id: u64,
     ) -> bool {
-        if self.call_epoch.load(Ordering::Acquire) != expected_epoch {
+        let Some(_lock_guard) = self.begin_populate_call(ic, expected_epoch) else {
             return false;
-        }
-        let mut guard = self
-            .mh_sites
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if self.call_epoch.load(Ordering::Acquire) != expected_epoch {
-            return false;
-        }
-        guard.insert(ic_addr, (is_invoke_exact, site_mt_id));
-        self.has_mh_sites.store(true, Ordering::Release);
+        };
+        let arc_entry = Arc::new(MhSiteFastEntry {
+            is_exact,
+            site_mt_id,
+        });
+        let ptr = Arc::as_ptr(&arc_entry) as usize;
+        self.retain_owner(arc_entry);
+        ic.mega_ptr.store(ptr, Ordering::Release);
+        ic.state.store(CallIc::MH_SITE_FAST, Ordering::Release);
         true
     }
 
@@ -2445,18 +2447,6 @@ impl FastIcTable {
         self.call_epoch.fetch_add(1, Ordering::SeqCst);
         if self.has_megamorphic.swap(false, Ordering::AcqRel) {
             self.megamorphic
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clear();
-        }
-        if self.has_varhandles.swap(false, Ordering::AcqRel) {
-            self.varhandles
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clear();
-        }
-        if self.has_mh_sites.swap(false, Ordering::AcqRel) {
-            self.mh_sites
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clear();
@@ -2486,6 +2476,17 @@ impl FastIcTable {
                     }
                 }
             }
+            let state = ic.state.load(Ordering::Acquire);
+            if matches!(state, CallIc::VARHANDLE_FAST | CallIc::VARHANDLE_CHECKED) {
+                let vh_addr = ic.mega_ptr.load(Ordering::Acquire);
+                if vh_addr != 0 {
+                    // SAFETY: `vh_addr` points to an `Arc<VarHandleFastEntry>` retained in `owners`.
+                    let entry = unsafe { &*(vh_addr as *const VarHandleFastEntry) };
+                    if entry.recv_tid != 0 && contains_type_id(entry.recv_tid) {
+                        return true;
+                    }
+                }
+            }
         }
         if self.has_megamorphic.load(Ordering::Acquire) {
             let mega = self
@@ -2494,17 +2495,6 @@ impl FastIcTable {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             for &(_, tid) in mega.keys() {
                 if tid != 0 && contains_type_id(tid) {
-                    return true;
-                }
-            }
-        }
-        if self.has_varhandles.load(Ordering::Acquire) {
-            let vhs = self
-                .varhandles
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for entry in vhs.values() {
-                if entry.recv_tid != 0 && contains_type_id(entry.recv_tid) {
                     return true;
                 }
             }

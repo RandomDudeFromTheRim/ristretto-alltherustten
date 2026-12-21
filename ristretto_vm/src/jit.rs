@@ -2915,14 +2915,18 @@ impl Compiler {
                     let threshold = if is_jdk_class_name(class.name()) {
                         if cfg!(target_family = "wasm") {
                             2_048
-                        } else {
+                        } else if ristretto_jit::fast::FastCompiler::has_loop(method.definition()) {
                             32
+                        } else {
+                            192
                         }
                     } else if self.batch_compilation_enabled {
                         if cfg!(target_family = "wasm") {
                             2_048
+                        } else if ristretto_jit::fast::FastCompiler::has_loop(method.definition()) {
+                            12
                         } else {
-                            8
+                            64
                         }
                     } else {
                         4
@@ -2983,13 +2987,13 @@ impl Compiler {
                     512
                 }
             } else if is_jdk {
-                if has_loop { 32 } else { 128 }
+                if has_loop { 32 } else { 192 }
             } else if has_loop {
                 4
             } else if method_name == "<init>" {
-                24
+                48
             } else {
-                16
+                32
             };
             let count = self
                 .fast_invocations
@@ -3201,6 +3205,11 @@ impl Compiler {
             })
             .function
             .clone();
+        // Reset the invocation counter upon Tier-1 publication so Tier-2 promotion counts
+        // post-Tier-1 executions rather than immediately triggering on the first call after Tier-1.
+        if let Some(entry) = self.fast_invocations.get(&key) {
+            entry.1.store(0, std::sync::atomic::Ordering::Relaxed);
+        }
         if cfg!(target_family = "wasm")
             && let Some(func) = &published
             && func.tier() == 1

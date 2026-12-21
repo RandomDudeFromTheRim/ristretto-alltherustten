@@ -27,7 +27,7 @@ use crate::method::Method;
 use crate::method_access_flags::MethodAccessFlags;
 use crate::verifiers::bytecode::config::VerifierConfig;
 use crate::verifiers::bytecode::control_flow::{
-    CodeInfo, compute_successors, validate_exception_table,
+    CodeInfo, validate_exception_table, visit_explicit_successors,
 };
 use crate::verifiers::bytecode::diagnostics::{VerificationDiagnostic, VerificationTrace};
 use crate::verifiers::bytecode::frame::Frame;
@@ -311,13 +311,16 @@ impl<'a, C: VerificationContext> FastPathVerifier<'a, C> {
             let offset = code_info.offset_at(index).unwrap_or(0);
             let next_offset = code_info.offset_at(index + 1).unwrap_or(code_length);
 
-            if let Ok((successors, falls_through)) =
-                compute_successors(offset, instruction, next_offset, code_info)
-            {
-                // A conditional branch lists its explicit target before fallthrough.
-                let explicit_count = successors.len().saturating_sub(usize::from(falls_through));
-                jump_targets.extend(successors.into_iter().take(explicit_count));
-            }
+            let _ = visit_explicit_successors(
+                offset,
+                instruction,
+                next_offset,
+                code_info,
+                |target| {
+                    jump_targets.insert(target);
+                    Ok(())
+                },
+            );
         }
 
         (jump_targets, handler_entries)

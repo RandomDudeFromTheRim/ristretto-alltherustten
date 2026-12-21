@@ -1,7 +1,7 @@
 use super::FastPathVerifier;
 use crate::JavaStr;
 use crate::attributes::Instruction;
-use crate::verifiers::bytecode::control_flow::compute_successors;
+use crate::verifiers::bytecode::control_flow::visit_explicit_successors;
 use crate::verifiers::bytecode::frame::Frame;
 use crate::verifiers::bytecode::handlers;
 use crate::verifiers::bytecode::handlers::references::ConstantPoolResolver;
@@ -10,23 +10,24 @@ use crate::verifiers::context::VerificationContext;
 use crate::verifiers::error::{Result, VerifyError};
 
 impl<C: VerificationContext> FastPathVerifier<'_, C> {
-    /// Executes an instruction, returning the next frame and successors.
-    pub(super) fn execute_instruction(
+    /// Executes an instruction in place on `frame`, visiting explicit branch targets without
+    /// allocating a successor vector and returning whether control falls through.
+    pub(super) fn execute_instruction_in_place(
         &self,
         offset: u16,
         index: usize,
         instruction: &Instruction,
-        frame: Frame,
-    ) -> Result<(Frame, Vec<u16>, bool)> {
+        frame: &mut Frame,
+        on_explicit_target: impl FnMut(u16) -> Result<()>,
+    ) -> Result<bool> {
         crate::verifiers::bytecode::constraints::verify_state(
             self.class_file,
             self.code,
             &self.code_info,
             instruction,
-            &frame,
+            frame,
             self.context,
         )?;
-        let mut next_frame = frame;
 
         // Calculate next offset for fallthrough
         let next_offset = if index + 1 < self.code_info.instruction_count() {
@@ -38,18 +39,47 @@ impl<C: VerificationContext> FastPathVerifier<'_, C> {
         };
 
         // Dispatch to handlers
-        let handled = self.dispatch_standard_instruction(instruction, &mut next_frame)?
-            || self.handle_reference_instruction(offset, instruction, &mut next_frame)?;
+        let handled = self.dispatch_standard_instruction(instruction, frame)?
+            || self.handle_reference_instruction(offset, instruction, frame)?;
 
         handled
             .then_some(())
             .ok_or_else(|| VerifyError::VerifyError("Unhandled instruction".to_string()))?;
 
-        // Compute successors
-        let (successors, falls_through) =
-            compute_successors(offset, instruction, next_offset, &self.code_info)?;
+        visit_explicit_successors(
+            offset,
+            instruction,
+            next_offset,
+            &self.code_info,
+            on_explicit_target,
+        )
+    }
 
-        Ok((next_frame, successors, falls_through))
+    #[cfg(test)]
+    pub(super) fn execute_instruction(
+        &self,
+        offset: u16,
+        index: usize,
+        instruction: &Instruction,
+        mut frame: Frame,
+    ) -> Result<(Frame, Vec<u16>, bool)> {
+        let mut successors = Vec::new();
+        let next_offset = if index + 1 < self.code_info.instruction_count() {
+            self.code_info
+                .offset_at(index + 1)
+                .unwrap_or_else(|| self.code_info.code_length())
+        } else {
+            self.code_info.code_length()
+        };
+        let falls_through =
+            self.execute_instruction_in_place(offset, index, instruction, &mut frame, |t| {
+                successors.push(t);
+                Ok(())
+            })?;
+        if falls_through {
+            successors.push(next_offset);
+        }
+        Ok((frame, successors, falls_through))
     }
 
     pub(super) fn dispatch_standard_instruction(

@@ -5,20 +5,89 @@ use crate::JavaError::{
 };
 use crate::configuration::VerifyMode;
 use crate::{Result, VM};
+use ahash::{AHashMap, AHashSet};
 use ristretto_classfile::attributes::Instruction;
-use ristretto_classfile::verifiers::bytecode::{ErrorClass, VerifierConfig, verify_class};
+use ristretto_classfile::verifiers::bytecode::{
+    ErrorClass, VerifierConfig, prepare_class_verification, verify_prepared_method,
+};
 use ristretto_classfile::verifiers::context::{MemberAccess, VerificationContext};
-use ristretto_classfile::{ClassFile, FieldAccessFlags, JavaStr, JavaString, MethodAccessFlags};
+use ristretto_classfile::{
+    ClassFile, Constant, FieldAccessFlags, JavaStr, JavaString, MethodAccessFlags,
+};
 use ristretto_classloader::{Class, ClassLoaderType, VerificationFailure};
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
+
+/// Precomputed summary of protected superclass members declared in a different runtime package.
+enum CrossPackageProtectedSupers {
+    /// Superclass chain is empty or only `java/lang/Object` (which has zero protected fields and
+    /// only two protected methods: `clone` and `finalize`).
+    OnlyObject,
+    /// No cross-package protected superclass members exist anywhere in the superclass chain.
+    None,
+    /// General superclass chain with at least one cross-package protected member: stores
+    /// `(is_field, member_name)` pairs for O(1) filtering before checking descriptors.
+    Some(AHashSet<(bool, String)>),
+}
+
+impl CrossPackageProtectedSupers {
+    fn compute(class: &Arc<Class>) -> Self {
+        let mut current = class.parent().ok().flatten();
+        let Some(first_parent) = current.as_ref() else {
+            return Self::None;
+        };
+        if first_parent.name() == "java/lang/Object" {
+            return if class.same_runtime_package(first_parent).unwrap_or(true) {
+                Self::None
+            } else {
+                Self::OnlyObject
+            };
+        }
+        let mut members: AHashSet<(bool, String)> = AHashSet::default();
+        while let Some(cls) = current {
+            if !class.same_runtime_package(&cls).unwrap_or(true) {
+                for field in cls.declared_fields() {
+                    if field.access_flags().contains(FieldAccessFlags::PROTECTED) {
+                        members.insert((true, field.name().to_owned()));
+                    }
+                }
+                for method in cls.methods() {
+                    if method.access_flags().contains(MethodAccessFlags::PROTECTED) {
+                        members.insert((false, method.name().to_owned()));
+                    }
+                }
+            }
+            current = cls.parent().ok().flatten();
+        }
+        if members.is_empty() {
+            Self::None
+        } else {
+            Self::Some(members)
+        }
+    }
+
+    #[inline]
+    fn may_match(&self, is_field: bool, name: &JavaStr) -> bool {
+        match self {
+            Self::None => false,
+            Self::OnlyObject => {
+                !is_field && matches!(name.as_bytes(), b"clone" | b"finalize")
+            }
+            Self::Some(set) => {
+                let name_str = name.to_str_lossy();
+                set.contains(&(is_field, name_str.into_owned()))
+            }
+        }
+    }
+}
 
 struct RuntimeVerificationContext<'a> {
     class: &'a Arc<Class>,
-    resolved: &'a HashMap<String, Arc<Class>>,
-    attempted: &'a HashSet<String>,
-    failed: &'a HashMap<String, VerificationFailure>,
+    resolved: &'a AHashMap<String, Arc<Class>>,
+    attempted: &'a AHashSet<String>,
+    failed: &'a AHashMap<String, VerificationFailure>,
+    cross_pkg_protected: &'a CrossPackageProtectedSupers,
     missing: RefCell<Vec<JavaString>>,
 }
 
@@ -88,12 +157,15 @@ impl RuntimeVerificationContext<'_> {
     }
 
     fn has_cross_package_protected_super_member(&self, access: &MemberAccess<'_>) -> bool {
-        let name = access.name.to_str_lossy();
-        let descriptor = access.descriptor.to_str_lossy();
         let is_field = matches!(
             access.instruction,
             Instruction::Getfield(_) | Instruction::Putfield(_)
         );
+        if !self.cross_pkg_protected.may_match(is_field, access.name) {
+            return false;
+        }
+        let name = access.name.to_str_lossy();
+        let descriptor = access.descriptor.to_str_lossy();
         let mut current = self.class.parent().ok().flatten();
         while let Some(cls) = current {
             let is_protected = if is_field {
@@ -301,7 +373,7 @@ impl VerificationContext for RuntimeVerificationContext<'_> {
         let c1 = self.lookup(class1);
         let c2 = self.lookup(class2);
         if let (Some(c1), Some(c2)) = (c1, c2) {
-            let mut ancestors = HashSet::new();
+            let mut ancestors = AHashSet::default();
             let mut cur = Some(c1.clone());
             while let Some(cls) = cur {
                 ancestors.insert(cls.name().to_string());
@@ -385,7 +457,7 @@ impl Thread {
         }
     }
 
-    pub(super) fn insert_hierarchy(map: &mut HashMap<String, Arc<Class>>, class: &Arc<Class>) {
+    pub(super) fn insert_hierarchy(map: &mut AHashMap<String, Arc<Class>>, class: &Arc<Class>) {
         let mut stack = vec![class.clone()];
         while let Some(cur) = stack.pop() {
             let name = cur.name().to_string();
@@ -517,12 +589,44 @@ impl Thread {
         class: &Arc<Class>,
         class_file: &ClassFile<'_>,
     ) -> std::result::Result<(), VerificationFailure> {
-        let mut resolved = HashMap::new();
-        Self::insert_hierarchy(&mut resolved, class);
-        let mut attempted: HashSet<String> = HashSet::new();
-        attempted.insert(class.name().to_string());
-        let mut failed: HashMap<String, VerificationFailure> = HashMap::new();
         let config = VerifierConfig::default().with_deferred_reflection_attributes(true);
+        // Perform structural class verification & CodeInfo construction ONCE per class.
+        let mut prepared = prepare_class_verification(class_file, &config)
+            .map_err(|error| VerificationFailure::from_verify_error(&error))?;
+
+        let mut resolved = AHashMap::default();
+        Self::insert_hierarchy(&mut resolved, class);
+        // Pre-populate already-loaded constant-pool classes without triggering any class loading
+        // or disk I/O so most classes verify in a single pass with zero retries.
+        if let Ok(Some(loader)) = class.class_loader() {
+            let mut cp_names: Vec<&JavaStr> = Vec::new();
+            let mut seen: AHashSet<&[u8]> = AHashSet::default();
+            for entry in class_file.constant_pool.iter() {
+                if let Constant::Class(name_idx) = entry
+                    && let Ok(name) = class_file.constant_pool.try_get_utf8(*name_idx)
+                {
+                    let bytes = name.as_bytes();
+                    if !bytes.starts_with(b"[")
+                        && name != class.java_name()
+                        && seen.insert(bytes)
+                    {
+                        cp_names.push(name);
+                    }
+                }
+            }
+            if !cp_names.is_empty() {
+                for loaded in loader.find_loaded_batch(&cp_names).await {
+                    Self::insert_hierarchy(&mut resolved, &loaded);
+                }
+            }
+        }
+
+        let cross_pkg_protected = CrossPackageProtectedSupers::compute(class);
+        let mut attempted: AHashSet<String> = AHashSet::default();
+        attempted.insert(class.name().to_string());
+        let mut failed: AHashMap<String, VerificationFailure> = AHashMap::default();
+        let method_count = prepared.method_count();
+        let mut method_done = vec![false; method_count];
 
         for _ in 0..32 {
             let context = RuntimeVerificationContext {
@@ -530,14 +634,34 @@ impl Thread {
                 resolved: &resolved,
                 attempted: &attempted,
                 failed: &failed,
+                cross_pkg_protected: &cross_pkg_protected,
                 missing: RefCell::new(Vec::new()),
             };
-            let result = verify_class(class_file, &context, &config)
-                .map(|_| ())
-                .map_err(|error| VerificationFailure::from_verify_error(&error));
+            let mut first_err: Option<VerificationFailure> = None;
+            for method_idx in 0..method_count {
+                if method_done[method_idx] {
+                    continue;
+                }
+                let missing_before = context.missing.borrow().len();
+                match verify_prepared_method(class_file, &mut prepared, method_idx, &context, &config)
+                {
+                    Ok(_) => {
+                        if context.missing.borrow().len() == missing_before {
+                            method_done[method_idx] = true;
+                        }
+                    }
+                    Err(error) => {
+                        first_err = Some(VerificationFailure::from_verify_error(&error));
+                        break;
+                    }
+                }
+            }
             let missing = context.missing.into_inner();
             if missing.is_empty() {
-                return result;
+                return match first_err {
+                    Some(err) => Err(err),
+                    None => Ok(()),
+                };
             }
             let mut loaded_any = false;
             let mut attempted_new = false;
@@ -558,7 +682,10 @@ impl Thread {
                 }
             }
             if !loaded_any && !attempted_new {
-                return result;
+                return match first_err {
+                    Some(err) => Err(err),
+                    None => Ok(()),
+                };
             }
         }
 
@@ -567,11 +694,17 @@ impl Thread {
             resolved: &resolved,
             attempted: &attempted,
             failed: &failed,
+            cross_pkg_protected: &cross_pkg_protected,
             missing: RefCell::new(Vec::new()),
         };
-        verify_class(class_file, &context, &config)
-            .map(|_| ())
-            .map_err(|error| VerificationFailure::from_verify_error(&error))
+        for method_idx in 0..method_count {
+            if method_done[method_idx] {
+                continue;
+            }
+            verify_prepared_method(class_file, &mut prepared, method_idx, &context, &config)
+                .map_err(|error| VerificationFailure::from_verify_error(&error))?;
+        }
+        Ok(())
     }
 
     async fn verify_class_with_demand_loading(
@@ -646,9 +779,9 @@ mod tests {
     #[test]
     fn test_failed_load_error_maps_all_error_classes_and_fallback() -> Result<()> {
         let cls = dummy_class("pkg/Owner")?;
-        let resolved = HashMap::new();
-        let attempted = HashSet::new();
-        let mut failed = HashMap::new();
+        let resolved = AHashMap::default();
+        let attempted = AHashSet::default();
+        let mut failed = AHashMap::default();
         failed.insert(
             "a/Fmt".to_string(),
             VerificationFailure::new(ErrorClass::ClassFormatError, "fmt".to_string()),
@@ -673,11 +806,13 @@ mod tests {
             "a/Ve".to_string(),
             VerificationFailure::new(ErrorClass::VerifyError, "ve".to_string()),
         );
+        let cross_pkg_protected = CrossPackageProtectedSupers::compute(&cls);
         let ctx = RuntimeVerificationContext {
             class: &cls,
             resolved: &resolved,
             attempted: &attempted,
             failed: &failed,
+            cross_pkg_protected: &cross_pkg_protected,
             missing: RefCell::new(Vec::new()),
         };
 
@@ -823,20 +958,22 @@ mod tests {
     #[test]
     fn test_verification_context_propagates_attempted_load_failures() -> Result<()> {
         let cls = dummy_class("pkg/Sub")?;
-        let resolved = HashMap::new();
-        let mut attempted = HashSet::new();
+        let resolved = AHashMap::default();
+        let mut attempted = AHashSet::default();
         attempted.insert("pkg/Missing".to_string());
         attempted.insert("pkg/BadTarget".to_string());
-        let mut failed = HashMap::new();
+        let mut failed = AHashMap::default();
         failed.insert(
             "pkg/BadTarget".to_string(),
             VerificationFailure::new(ErrorClass::ClassFormatError, "bad".to_string()),
         );
+        let cross_pkg_protected = CrossPackageProtectedSupers::compute(&cls);
         let ctx = RuntimeVerificationContext {
             class: &cls,
             resolved: &resolved,
             attempted: &attempted,
             failed: &failed,
+            cross_pkg_protected: &cross_pkg_protected,
             missing: RefCell::new(Vec::new()),
         };
 

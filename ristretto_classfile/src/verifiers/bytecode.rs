@@ -87,7 +87,8 @@ pub use stackmap::{
     compute_stack_maps_with_options,
 };
 pub use unified::{
-    ErrorClass, VerificationPath, VerificationResult, verify_class, verify_class_cached,
-    verify_method, verify_method_cached,
+    ErrorClass, PreparedClassVerification, VerificationPath, VerificationResult,
+    prepare_class_verification, verify_class, verify_class_cached, verify_method,
+    verify_method_cached, verify_prepared_method,
 };
 pub use verifier::verify;

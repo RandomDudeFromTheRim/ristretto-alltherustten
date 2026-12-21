@@ -207,11 +207,15 @@ impl GarbageCollector {
     ///
     /// # Safety
     /// `src` must point to a valid, rooted flat JVM `ObjectHeader` belonging to this collector.
+    /// Fast synchronous shallow clone directly in the current thread's TLAB without registering
+    /// a temporary `GlobalRoot`.
+    ///
+    /// # Safety
+    /// - `src` must be a live, rooted flat JVM heap header on an attached mutator thread.
+    /// - The caller must either return the returned header directly to Fast-JIT code or root it
+    ///   before the next safepoint.
     #[inline]
-    pub unsafe fn try_alloc_flat_clone_fast_rooted(
-        &self,
-        src: HeapRef,
-    ) -> Option<(*mut ObjectHeader, GlobalRootSlot)> {
+    pub unsafe fn try_alloc_flat_clone_fast_unrooted(&self, src: HeapRef) -> Option<*mut ObjectHeader> {
         // SAFETY: caller guarantees `src` is a live rooted flat JVM header.
         let (type_id, aux, is_ref, total_size, has_refs) = unsafe {
             let hdr = &*src.0;
@@ -249,6 +253,16 @@ impl GarbageCollector {
         if has_refs {
             self.enqueue_trace_children_if_active(dst);
         }
+        Some(dst)
+    }
+
+    #[inline]
+    pub unsafe fn try_alloc_flat_clone_fast_rooted(
+        &self,
+        src: HeapRef,
+    ) -> Option<(*mut ObjectHeader, GlobalRootSlot)> {
+        // SAFETY: caller guarantees `src` is a live rooted flat JVM header.
+        let dst = unsafe { self.try_alloc_flat_clone_fast_unrooted(src)? };
         let slot = self.root_flat_header(dst);
         Some((dst, slot))
     }

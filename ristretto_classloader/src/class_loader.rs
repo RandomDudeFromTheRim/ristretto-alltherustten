@@ -989,6 +989,49 @@ impl ClassLoader {
         }
     }
 
+    /// Batch lookup of already-loaded internal class names (e.g. `java/lang/String`) across this
+    /// classloader and its parent chain, acquiring each loader's read lock at most once.
+    /// Never triggers class loading or disk I/O.
+    pub async fn find_loaded_batch(&self, names: &[&JavaStr]) -> Vec<Arc<Class>> {
+        if names.is_empty() {
+            return Vec::new();
+        }
+        let mut found = Vec::new();
+        let mut remaining: Vec<&JavaStr> = names.to_vec();
+        let mut current = self.this.upgrade();
+        while let Some(loader) = current {
+            if remaining.is_empty() {
+                break;
+            }
+            let classes = loader.classes.read().await;
+            let mut next_remaining = Vec::new();
+            for name in remaining {
+                if let Some(cls) = classes.get(name) {
+                    found.push(Arc::clone(cls));
+                } else {
+                    next_remaining.push(name);
+                }
+            }
+            drop(classes);
+            if !next_remaining.is_empty() {
+                let weak = loader.weak_classes.read();
+                let mut still_remaining = Vec::new();
+                for name in next_remaining {
+                    if let Some(cls) = weak.get(name).and_then(Weak::upgrade) {
+                        found.push(cls);
+                    } else {
+                        still_remaining.push(name);
+                    }
+                }
+                remaining = still_remaining;
+            } else {
+                remaining = next_remaining;
+            }
+            current = loader.parent().await;
+        }
+        found
+    }
+
     /// Find a cached class in this loader only, without consulting native parents.
     /// Java loaders combine this with their initiating associations before applying
     /// their own delegation policy.

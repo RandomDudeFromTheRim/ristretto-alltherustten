@@ -3,7 +3,9 @@
 use super::dispatch::{pop_field_value, push_field_bits, stack_live_refs};
 use super::{EmitCtx, i32_to_ptr_unsigned, i64_to_ptr, ptr_to_i64};
 use crate::Result;
-use crate::fast::abi::{FastFieldKind, FieldIc, StaticIc, TYPE_CHECK_CACHE_LEN, TypeCheckIc};
+use crate::fast::abi::{
+    FastFieldKind, FieldIc, StaticIc, TYPE_CHECK_CACHE_LEN, TYPE_CHECK_NEG_CACHE_LEN, TypeCheckIc,
+};
 use crate::instruction::{FieldKind, resolve_field_descriptor};
 use crate::local_variables::LocalVariables;
 use crate::operand_stack::OperandStack;
@@ -1183,6 +1185,7 @@ pub(super) fn emit_instanceof(
         &[],
     );
 
+    let neg_probe_entry = builder.create_block();
     let mut cur_probe = probe_entry;
     for slot in 0..TYPE_CHECK_CACHE_LEN {
         builder.switch_to_block(cur_probe);
@@ -1206,13 +1209,51 @@ pub(super) fn emit_instanceof(
             let next_probe = builder.create_block();
             builder
                 .ins()
-                .brif(cached_tid, next_probe, &[], slow_block, &[]);
+                .brif(cached_tid, next_probe, &[], neg_probe_entry, &[]);
             cur_probe = next_probe;
         } else {
             builder.ins().brif(
                 pos_eq,
                 done_block,
                 &[BlockArg::Value(one32)],
+                neg_probe_entry,
+                &[],
+            );
+        }
+    }
+
+    // Probe negative subtype cache (`neg_tids[0..TYPE_CHECK_NEG_CACHE_LEN]`) inline so negative
+    // interface/superclass `instanceof` checks return `0` in ~2 ns without crossing FFI.
+    let mut cur_neg = neg_probe_entry;
+    for slot in 0..TYPE_CHECK_NEG_CACHE_LEN {
+        builder.switch_to_block(cur_neg);
+        let neg_addr = builder
+            .ins()
+            .iadd_imm_s(ic_ptr, i64::from(TypeCheckIc::neg_tid_offset(slot)));
+        let cached_neg = builder
+            .ins()
+            .atomic_load(types::I32, MemFlagsData::trusted(), neg_addr);
+        let neg_eq = builder.ins().icmp(IntCC::Equal, actual_tid, cached_neg);
+        if slot + 1 < TYPE_CHECK_NEG_CACHE_LEN {
+            let miss_block = builder.create_block();
+            builder.ins().brif(
+                neg_eq,
+                done_block,
+                &[BlockArg::Value(zero32)],
+                miss_block,
+                &[],
+            );
+            builder.switch_to_block(miss_block);
+            let next_neg = builder.create_block();
+            builder
+                .ins()
+                .brif(cached_neg, next_neg, &[], slow_block, &[]);
+            cur_neg = next_neg;
+        } else {
+            builder.ins().brif(
+                neg_eq,
+                done_block,
+                &[BlockArg::Value(zero32)],
                 slow_block,
                 &[],
             );

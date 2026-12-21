@@ -311,6 +311,60 @@ fn verify_method_scoped<C: VerificationContext>(
 /// # Errors
 ///
 /// Returns the first verification error encountered.
+/// Structurally verified class metadata reused across demand-loading verification retries.
+#[derive(Debug)]
+pub struct PreparedClassVerification {
+    verified: Vec<VerifiedMethod>,
+}
+
+impl PreparedClassVerification {
+    /// Returns the number of methods prepared for bytecode verification.
+    #[must_use]
+    pub fn method_count(&self) -> usize {
+        self.verified.len()
+    }
+}
+
+/// Performs class-level structural verification once and returns reusable per-method `CodeInfo`.
+///
+/// # Errors
+/// Returns a structural `VerifyError` if the class file format is invalid.
+pub fn prepare_class_verification(
+    class_file: &ClassFile<'_>,
+    config: &VerifierConfig,
+) -> Result<PreparedClassVerification> {
+    let mode = if config.defer_reflection_attributes() {
+        crate::verifiers::attributes::AttributeVerificationMode::Runtime
+    } else {
+        crate::verifiers::attributes::AttributeVerificationMode::Strict
+    };
+    let verified = crate::verifiers::verifier::verify_with_code_info_mode(class_file, mode)?;
+    Ok(PreparedClassVerification { verified })
+}
+
+/// Verifies a single method using pre-computed structural metadata from
+/// [`prepare_class_verification`], avoiding repeated structural passes across demand-loading retries.
+///
+/// # Errors
+/// Returns a `VerifyError` if bytecode verification of `method_index` fails.
+pub fn verify_prepared_method<C: VerificationContext>(
+    class_file: &ClassFile<'_>,
+    prepared: &mut PreparedClassVerification,
+    method_index: usize,
+    context: &C,
+    config: &VerifierConfig,
+) -> Result<VerificationResult> {
+    let method = class_file
+        .methods
+        .get(method_index)
+        .ok_or_else(|| VerifyError::VerifyError(format!("Invalid method index {method_index}")))?;
+    let code_info = prepared
+        .verified
+        .get_mut(method_index)
+        .and_then(|v| v.code_info.take());
+    verify_method_preverified(class_file, method, context, config, code_info)
+}
+
 pub fn verify_class<C: VerificationContext>(
     class_file: &ClassFile<'_>,
     context: &C,
