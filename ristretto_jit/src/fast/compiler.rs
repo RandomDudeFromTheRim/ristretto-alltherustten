@@ -482,6 +482,10 @@ pub(crate) struct FastHelpers {
     pub(crate) current_thread_slow: FuncRef,
     pub(crate) identity_hash_slow: FuncRef,
     pub(crate) arraycopy_fast: FuncRef,
+    pub(crate) class_is_instance_fast: FuncRef,
+    pub(crate) object_get_class_fast: FuncRef,
+    pub(crate) class_is_primitive_fast: FuncRef,
+    pub(crate) class_is_array_fast: FuncRef,
     pub(crate) deopt_trap: FuncRef,
     pub(crate) frem: FuncRef,
     pub(crate) drem: FuncRef,
@@ -536,6 +540,10 @@ enum KnownIntrinsic {
     SystemIdentityHashCode,
     ObjectHashCodeSpecial,
     SystemArraycopy,
+    ClassIsInstance,
+    ObjectGetClass,
+    ClassIsPrimitive,
+    ClassIsArray,
     ObjectInit,
 }
 
@@ -720,6 +728,30 @@ fn classify_intrinsic(
             b"arraycopy",
             b"(Ljava/lang/Object;ILjava/lang/Object;II)V",
         ) => Some(KnownIntrinsic::SystemArraycopy),
+        (
+            CallTarget::Virtual(_) | CallTarget::Special(_),
+            b"java/lang/Class",
+            b"isInstance",
+            b"(Ljava/lang/Object;)Z",
+        ) => Some(KnownIntrinsic::ClassIsInstance),
+        (
+            CallTarget::Virtual(_) | CallTarget::Special(_) | CallTarget::Interface(_, _),
+            _,
+            b"getClass",
+            b"()Ljava/lang/Class;",
+        ) => Some(KnownIntrinsic::ObjectGetClass),
+        (
+            CallTarget::Virtual(_) | CallTarget::Special(_),
+            b"java/lang/Class",
+            b"isPrimitive",
+            b"()Z",
+        ) => Some(KnownIntrinsic::ClassIsPrimitive),
+        (
+            CallTarget::Virtual(_) | CallTarget::Special(_),
+            b"java/lang/Class",
+            b"isArray",
+            b"()Z",
+        ) => Some(KnownIntrinsic::ClassIsArray),
         (CallTarget::Special(_), b"java/lang/Object", b"<init>", b"()V") if object_init_noop => {
             Some(KnownIntrinsic::ObjectInit)
         }

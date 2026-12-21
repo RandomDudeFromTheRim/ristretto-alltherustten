@@ -3301,6 +3301,8 @@ impl Compiler {
                     || mname.starts_with("getLong")
                     || mname.starts_with("getFloat")
                     || mname.starts_with("getDouble")
+                    || mname.starts_with("getReference")
+                    || mname.starts_with("getObject")
                     || mname.starts_with("putBoolean")
                     || mname.starts_with("putByte")
                     || mname.starts_with("putChar")
@@ -3309,15 +3311,22 @@ impl Compiler {
                     || mname.starts_with("putLong")
                     || mname.starts_with("putFloat")
                     || mname.starts_with("putDouble")
+                    || mname.starts_with("putReference")
+                    || mname.starts_with("putObject")
                     || matches!(
                         mname,
                         "compareAndSetInt"
                             | "compareAndSetLong"
+                            | "compareAndSetReference"
+                            | "compareAndSetObject"
                             | "compareAndExchangeByte"
                             | "compareAndExchangeShort"
                             | "compareAndExchangeInt"
                             | "compareAndExchangeLong"
+                            | "compareAndExchangeReference"
+                            | "compareAndExchangeObject"
                     )))
+            || (cname == "java/lang/ref/Reference" && matches!(mname, "get0" | "refersTo0"))
             || (cname == "java/lang/Class"
                 && matches!(
                     mname,
@@ -3347,15 +3356,25 @@ impl Compiler {
         });
         let trampoline_ptr = Arc::as_ptr(&trampoline_desc) as usize;
         let symbols = crate::fast_jit::fast_helper_symbols();
+        let is_object_hashcode = cname == "java/lang/Object"
+            && mname == "hashCode"
+            && method.descriptor() == "()I";
         let compile = || {
             with_compile_stack(|| {
-                self.fast_compiler.compile_sync_intrinsic_trampoline(
-                    arg_kinds,
-                    return_kind,
-                    trampoline_ptr,
-                    trampoline_desc as Arc<dyn std::any::Any + Send + Sync>,
-                    &symbols,
-                )
+                if is_object_hashcode {
+                    self.fast_compiler.compile_object_hashcode_trampoline(
+                        crate::fast_jit::flat_heap_abi(false, false).mark_word_offset,
+                        &symbols,
+                    )
+                } else {
+                    self.fast_compiler.compile_sync_intrinsic_trampoline(
+                        arg_kinds,
+                        return_kind,
+                        trampoline_ptr,
+                        trampoline_desc as Arc<dyn std::any::Any + Send + Sync>,
+                        &symbols,
+                    )
+                }
             })
         };
         let function = if let Some(gc_ctx) = thread.gc_context() {

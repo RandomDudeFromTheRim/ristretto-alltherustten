@@ -4,7 +4,7 @@ use crate::java::lang::class::get_class_no_init;
 use ristretto_classfile::JAVA_11;
 use ristretto_classfile::VersionSpecification::{Equal, GreaterThan, GreaterThanOrEqual};
 use ristretto_classloader::{
-    BorrowedObject, BorrowedReturn, BorrowedValue, FlatReferenceMut, GcObject, Value,
+    BorrowedReturn, BorrowedValue, FlatReferenceMut, GcObject, Value,
 };
 use ristretto_macros::intrinsic_method;
 use ristretto_types::Error::{InternalError, InvalidOperand};
@@ -50,47 +50,6 @@ fn exchange_bytes<T: Thread + 'static, const N: usize>(
     exchange_bytes_ref(thread, base_ref, offset, expected, replacement)
 }
 
-#[inline]
-fn value_to_borrowed_return(value: Value) -> BorrowedReturn {
-    match value {
-        Value::Int(v) => BorrowedReturn::Int(v),
-        Value::Long(v) => BorrowedReturn::Long(v),
-        Value::Float(v) => BorrowedReturn::Float(v),
-        Value::Double(v) => BorrowedReturn::Double(v),
-        Value::Object(Some(obj)) => BorrowedReturn::Object(obj),
-        Value::Object(None) => BorrowedReturn::Null,
-        Value::Unused => BorrowedReturn::Void,
-    }
-}
-
-fn exchange_int_word_non_static<T: Thread + 'static, const N: usize>(
-    thread: &T,
-    base: Option<&GcObject>,
-    offset: i64,
-    (expected, new): (i32, i32),
-    encode: impl Fn(i32) -> [u8; N],
-    decode: impl Fn([u8; N]) -> i32,
-    mask: i32,
-) -> Result<i32> {
-    if N == 2 && offset & 3 == 3 && base.is_none_or(|obj| obj.as_object_view().is_err()) {
-        return Err(ristretto_types::JavaError::IllegalArgumentException(
-            "Update spans the word, not supported".into(),
-        )
-        .into());
-    }
-    if let Some(bytes) = exchange_bytes_ref(thread, base, offset, encode(expected), encode(new))? {
-        return Ok(decode(bytes));
-    }
-    let witness = if let Some(obj) = base {
-        let index = usize::try_from(offset)?;
-        let object = obj.as_object_view()?;
-        object.compare_exchange_int_slot(index, expected, new, mask)?
-    } else {
-        i32::try_from(offset)?
-    };
-    Ok(decode(encode(witness)))
-}
-
 fn exchange_int_word_fast<T: Thread + 'static, const N: usize>(
     thread: &Arc<T>,
     args: &[BorrowedValue<'_>],
@@ -112,16 +71,43 @@ fn exchange_int_word_fast<T: Thread + 'static, const N: usize>(
     if base_opt.is_some() && (offset & STATIC_FIELD_OFFSET_MASK != 0) {
         return Ok(None);
     }
-    let rooted = base_opt.map(BorrowedObject::to_rooted);
-    let witness = exchange_int_word_non_static(
-        thread.as_ref(),
-        rooted.as_ref(),
-        offset,
-        (expected, new),
-        encode,
-        decode,
-        mask,
-    )?;
+    let witness = if let Some(base) = base_opt {
+        let is_prim_array = base.primitive_array_byte_len().is_some();
+        if N == 2 && offset & 3 == 3 && (is_prim_array || base.is_reference_array()) {
+            return Err(ristretto_types::JavaError::IllegalArgumentException(
+                "Update spans the word, not supported".into(),
+            )
+            .into());
+        }
+        let index = usize::try_from(offset)?;
+        if is_prim_array {
+            let bytes = base
+                .compare_exchange_bytes(index, encode(expected), encode(new))
+                .map_err(|err| InternalError(err.to_string()))?
+                .ok_or_else(|| InternalError("Expected primitive array".into()))?;
+            decode(bytes)
+        } else {
+            let raw = base.compare_exchange_int_slot(index, expected, new, mask)?;
+            decode(encode(raw))
+        }
+    } else {
+        if N == 2 && offset & 3 == 3 {
+            return Err(ristretto_types::JavaError::IllegalArgumentException(
+                "Update spans the word, not supported".into(),
+            )
+            .into());
+        }
+        if let Some(bytes) = foreign_memory::compare_exchange(
+            thread.vm()?.native_memory(),
+            offset,
+            encode(expected),
+            encode(new),
+        )? {
+            decode(bytes)
+        } else {
+            decode(encode(i32::try_from(offset)?))
+        }
+    };
     if return_bool {
         Ok(Some(BorrowedReturn::Int(i32::from(witness == expected))))
     } else {
@@ -147,19 +133,24 @@ fn exchange_long_fast<T: Thread + 'static>(
     if base_opt.is_some() && (offset & STATIC_FIELD_OFFSET_MASK != 0) {
         return Ok(None);
     }
-    let rooted = base_opt.map(BorrowedObject::to_rooted);
-    let witness = if let Some(bytes) = exchange_bytes_ref(
-        thread.as_ref(),
-        rooted.as_ref(),
+    let witness = if let Some(base) = base_opt {
+        let index = usize::try_from(offset)?;
+        if base.primitive_array_byte_len().is_some() {
+            let bytes = base
+                .compare_exchange_bytes(index, expected.to_ne_bytes(), new.to_ne_bytes())
+                .map_err(|err| InternalError(err.to_string()))?
+                .ok_or_else(|| InternalError("Expected primitive array".into()))?;
+            i64::from_ne_bytes(bytes)
+        } else {
+            base.compare_exchange_long_slot(index, expected, new)?
+        }
+    } else if let Some(bytes) = foreign_memory::compare_exchange(
+        thread.vm()?.native_memory(),
         offset,
         expected.to_ne_bytes(),
         new.to_ne_bytes(),
     )? {
         i64::from_ne_bytes(bytes)
-    } else if let Some(obj) = rooted.as_ref() {
-        let index = usize::try_from(offset)?;
-        let object = obj.as_object_view()?;
-        object.compare_exchange_long_slot(index, expected, new)?
     } else {
         offset
     };
@@ -192,23 +183,19 @@ fn exchange_reference_fast<T: Thread + 'static>(
         return Ok(None);
     }
     let slot = usize::try_from(offset)?;
-    let base = base_borrowed.to_rooted();
-    let expected = Value::Object(expected_opt.map(BorrowedObject::to_rooted));
-    let replacement = Value::Object(replacement_opt.map(BorrowedObject::to_rooted));
-    let mut reference = base.as_reference_mut()?;
-    let (witness, updated) = match &mut reference {
-        FlatReferenceMut::Object(object) => {
-            object.compare_exchange_ref_slot(slot, &expected, replacement)?
-        }
-        FlatReferenceMut::Array(array) => array
-            .compare_exchange(slot / REFERENCE_SIZE, &expected, replacement)
-            .map_err(|_| InternalError("Invalid reference array index".into()))?,
-        _ => return Err(InternalError("Invalid reference type".into())),
+    let (witness, updated) = if base_borrowed.is_reference_array() {
+        base_borrowed
+            .compare_exchange_ref_array_raw(slot / REFERENCE_SIZE, expected_opt, replacement_opt)
+            .map_err(|_| InternalError("Invalid reference array index".into()))?
+    } else if base_borrowed.primitive_array_byte_len().is_some() {
+        return Err(InternalError("Invalid reference type".into()));
+    } else {
+        base_borrowed.compare_exchange_ref_slot_raw(slot, expected_opt, replacement_opt)?
     };
     if return_bool {
         Ok(Some(BorrowedReturn::Int(i32::from(updated))))
     } else {
-        Ok(Some(value_to_borrowed_return(witness)))
+        Ok(Some(witness))
     }
 }
 

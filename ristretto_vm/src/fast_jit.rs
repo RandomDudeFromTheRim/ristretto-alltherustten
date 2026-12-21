@@ -520,6 +520,22 @@ pub(crate) fn fast_helper_symbols() -> Vec<(&'static str, *const u8)> {
             symbols::ARRAYCOPY_FAST,
             jit_fast_arraycopy as *const u8,
         ),
+        (
+            symbols::CLASS_IS_INSTANCE_FAST,
+            jit_fast_class_is_instance as *const u8,
+        ),
+        (
+            symbols::OBJECT_GET_CLASS_FAST,
+            jit_fast_object_get_class as *const u8,
+        ),
+        (
+            symbols::CLASS_IS_PRIMITIVE_FAST,
+            jit_fast_class_is_primitive as *const u8,
+        ),
+        (
+            symbols::CLASS_IS_ARRAY_FAST,
+            jit_fast_class_is_array as *const u8,
+        ),
         (symbols::DEOPT_TRAP, deopt::jit_fast_deopt_trap as *const u8),
     ]
 }
@@ -2069,6 +2085,231 @@ extern "C" fn jit_fast_arraycopy(
         let ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
         crate::perf_profile::record_ffi_helper("jit_fast_arraycopy", ns);
     }
+}
+
+extern "C" fn jit_fast_class_is_instance(
+    ctx: *mut FastJitContext,
+    bci: i32,
+    cls_bits: i64,
+    obj_bits: i64,
+) -> i32 {
+    if obj_bits == 0 || cls_bits == 0 {
+        return 0;
+    }
+    let profile_start = crate::perf_profile::is_enabled().then(std::time::Instant::now);
+    // SAFETY: JIT passes the live `FastJitContext` pinned on the stack of `execute_fast`.
+    let (jit_ctx, vm_ctx) = unsafe { ctx_and_vm(ctx) };
+    let cls_hdr = cls_bits as usize as *mut ObjectHeader;
+    let obj_hdr = obj_bits as usize as *mut ObjectHeader;
+    // SAFETY: both headers are non-null and rooted by the caller's `FastShadowFrame`.
+    let cls_id = unsafe { vm_ctx.gc.flat_object_identity(cls_hdr) };
+    // SAFETY: `obj_hdr` is non-null and rooted.
+    let obj_tid = unsafe { (*obj_hdr).type_id };
+
+    let mut result: Option<i32> = None;
+    if let Some(reg) = vm_ctx.vm.cached_class_registry()
+        && let Some(Some(ok)) = reg.with_class_by_identity(cls_id, |target_class| {
+            if obj_tid <= TYPE_ID_DOUBLE_ARRAY {
+                let prim_name =
+                    ristretto_classloader::gc_object::primitive_array_class_name(obj_tid)?;
+                let tname = target_class.name();
+                Some(
+                    tname == prim_name
+                        || matches!(
+                            tname,
+                            "java/lang/Object" | "java/lang/Cloneable" | "java/io/Serializable"
+                        ),
+                )
+            } else {
+                // SAFETY: `obj_hdr` is non-null, non-primitive-array, and rooted.
+                let obj_class = unsafe {
+                    ristretto_classloader::gc_object::flat_header_class_ref(vm_ctx.gc, obj_hdr)
+                }?;
+                ristretto_types::try_is_assignable_from_sync(target_class, obj_class)
+            }
+        })
+    {
+        result = Some(i32::from(ok));
+    }
+
+    let out = if let Some(v) = result {
+        v
+    } else {
+        let mut params = ristretto_types::Parameters::default();
+        params.push(Value::Object(GcObject::from_heap_ref_rooted(
+            vm_ctx.gc,
+            HeapRef(cls_hdr),
+        )));
+        params.push(Value::Object(GcObject::from_heap_ref_rooted(
+            vm_ctx.gc,
+            HeapRef(obj_hdr),
+        )));
+        let thread = vm_ctx.thread.clone();
+        match run_async_gc_safe(jit_ctx, vm_ctx, async move {
+            ristretto_intrinsics::java::lang::class::is_instance(thread, params).await
+        }) {
+            Ok(Some(Value::Int(v))) => v,
+            Ok(_) => 0,
+            Err(err) => {
+                exceptions::record_error(jit_ctx, vm_ctx, bci, err);
+                0
+            }
+        }
+    };
+
+    if let Some(started) = profile_start {
+        let ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        crate::perf_profile::record_ffi_helper("jit_fast_class_is_instance", ns);
+    }
+    out
+}
+
+extern "C" fn jit_fast_object_get_class(
+    ctx: *mut FastJitContext,
+    bci: i32,
+    obj_bits: i64,
+) -> i64 {
+    if obj_bits == 0 {
+        return 0;
+    }
+    let profile_start = crate::perf_profile::is_enabled().then(std::time::Instant::now);
+    // SAFETY: JIT passes the live `FastJitContext` pinned on the stack of `execute_fast`.
+    let (jit_ctx, vm_ctx) = unsafe { ctx_and_vm(ctx) };
+    let hdr = obj_bits as usize as *mut ObjectHeader;
+    // SAFETY: `hdr` is non-null and rooted by the caller's `FastShadowFrame`.
+    let tid = unsafe { (*hdr).type_id };
+
+    let mut result: Option<i64> = None;
+    if tid <= TYPE_ID_DOUBLE_ARRAY {
+        if let Some(mirror) = vm_ctx.vm.cached_primitive_array_mirror_header(tid) {
+            result = Some(mirror as usize as i64);
+        }
+    } else if let Some(class) =
+        // SAFETY: `hdr` is a non-null, non-primitive-array flat object rooted by the caller.
+        unsafe { ristretto_classloader::gc_object::flat_header_class_ref(vm_ctx.gc, hdr) }
+    {
+        let mirror = class.cached_object_header();
+        if !mirror.is_null() {
+            result = Some(mirror as usize as i64);
+        }
+    }
+
+    let out = if let Some(v) = result {
+        v
+    } else {
+        let mut params = ristretto_types::Parameters::default();
+        params.push(Value::Object(GcObject::from_heap_ref_rooted(
+            vm_ctx.gc,
+            HeapRef(hdr),
+        )));
+        let thread = vm_ctx.thread.clone();
+        match run_async_gc_safe(jit_ctx, vm_ctx, async move {
+            ristretto_intrinsics::java::lang::object::get_class(thread, params).await
+        }) {
+            Ok(Some(Value::Object(Some(mirror)))) => mirror.header_ptr() as usize as i64,
+            Ok(_) => 0,
+            Err(err) => {
+                exceptions::record_error(jit_ctx, vm_ctx, bci, err);
+                0
+            }
+        }
+    };
+
+    if let Some(started) = profile_start {
+        let ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        crate::perf_profile::record_ffi_helper("jit_fast_object_get_class", ns);
+    }
+    out
+}
+
+extern "C" fn jit_fast_class_is_primitive(
+    ctx: *mut FastJitContext,
+    bci: i32,
+    cls_bits: i64,
+) -> i32 {
+    if cls_bits == 0 {
+        return 0;
+    }
+    let profile_start = crate::perf_profile::is_enabled().then(std::time::Instant::now);
+    // SAFETY: JIT passes the live `FastJitContext` pinned on the stack of `execute_fast`.
+    let (jit_ctx, vm_ctx) = unsafe { ctx_and_vm(ctx) };
+    let cls_hdr = cls_bits as usize as *mut ObjectHeader;
+    // SAFETY: `cls_hdr` is non-null and rooted by the caller's `FastShadowFrame`.
+    let cls_id = unsafe { vm_ctx.gc.flat_object_identity(cls_hdr) };
+
+    let out = if let Some(reg) = vm_ctx.vm.cached_class_registry()
+        && let Some(is_prim) = reg.with_class_by_identity(cls_id, Class::is_primitive)
+    {
+        i32::from(is_prim)
+    } else {
+        let mut params = ristretto_types::Parameters::default();
+        params.push(Value::Object(GcObject::from_heap_ref_rooted(
+            vm_ctx.gc,
+            HeapRef(cls_hdr),
+        )));
+        let thread = vm_ctx.thread.clone();
+        match run_async_gc_safe(jit_ctx, vm_ctx, async move {
+            ristretto_intrinsics::java::lang::class::is_primitive(thread, params).await
+        }) {
+            Ok(Some(Value::Int(v))) => v,
+            Ok(_) => 0,
+            Err(err) => {
+                exceptions::record_error(jit_ctx, vm_ctx, bci, err);
+                0
+            }
+        }
+    };
+
+    if let Some(started) = profile_start {
+        let ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        crate::perf_profile::record_ffi_helper("jit_fast_class_is_primitive", ns);
+    }
+    out
+}
+
+extern "C" fn jit_fast_class_is_array(
+    ctx: *mut FastJitContext,
+    bci: i32,
+    cls_bits: i64,
+) -> i32 {
+    if cls_bits == 0 {
+        return 0;
+    }
+    let profile_start = crate::perf_profile::is_enabled().then(std::time::Instant::now);
+    // SAFETY: JIT passes the live `FastJitContext` pinned on the stack of `execute_fast`.
+    let (jit_ctx, vm_ctx) = unsafe { ctx_and_vm(ctx) };
+    let cls_hdr = cls_bits as usize as *mut ObjectHeader;
+    // SAFETY: `cls_hdr` is non-null and rooted by the caller's `FastShadowFrame`.
+    let cls_id = unsafe { vm_ctx.gc.flat_object_identity(cls_hdr) };
+
+    let out = if let Some(reg) = vm_ctx.vm.cached_class_registry()
+        && let Some(is_arr) = reg.with_class_by_identity(cls_id, Class::is_array)
+    {
+        i32::from(is_arr)
+    } else {
+        let mut params = ristretto_types::Parameters::default();
+        params.push(Value::Object(GcObject::from_heap_ref_rooted(
+            vm_ctx.gc,
+            HeapRef(cls_hdr),
+        )));
+        let thread = vm_ctx.thread.clone();
+        match run_async_gc_safe(jit_ctx, vm_ctx, async move {
+            ristretto_intrinsics::java::lang::class::is_array(thread, params).await
+        }) {
+            Ok(Some(Value::Int(v))) => v,
+            Ok(_) => 0,
+            Err(err) => {
+                exceptions::record_error(jit_ctx, vm_ctx, bci, err);
+                0
+            }
+        }
+    };
+
+    if let Some(started) = profile_start {
+        let ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        crate::perf_profile::record_ffi_helper("jit_fast_class_is_array", ns);
+    }
+    out
 }
 
 extern "C" fn jit_fast_safepoint_poll(ctx: *mut FastJitContext) {

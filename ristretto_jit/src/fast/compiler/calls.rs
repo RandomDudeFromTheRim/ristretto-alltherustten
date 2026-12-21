@@ -1085,6 +1085,95 @@ pub(super) fn emit_invoke(
                 emit.emit_pending_exception_check(builder, bci);
                 return Ok(());
             }
+            KnownIntrinsic::ClassIsInstance => {
+                let obj = stack.pop_object(builder)?;
+                let cls = stack.pop_object(builder)?;
+                let mut refs = stack_live_refs(stack);
+                refs.push(obj);
+                emit.emit_null_check(builder, locals, &refs, cls, bci)?;
+                let done_blk = builder.create_block();
+                builder.append_block_param(done_blk, types::I32);
+                let check_blk = builder.create_block();
+                let null_blk = builder.create_block();
+                builder.ins().brif(obj, check_blk, &[], null_blk, &[]);
+                builder.seal_block(null_blk);
+                builder.seal_block(check_blk);
+
+                builder.switch_to_block(null_blk);
+                let zero = builder.ins().iconst(types::I32, 0);
+                builder.ins().jump(done_blk, &[BlockArg::Value(zero)]);
+
+                builder.switch_to_block(check_blk);
+                let base_refs = stack_live_refs(stack);
+                let leaf_prev =
+                    emit.shadow
+                        .spill_and_link(builder, locals, &base_refs, &[cls, obj], bci)?;
+                let bci_val = builder.ins().iconst(types::I32, bci as i64);
+                let call = builder.ins().call(
+                    emit.helpers.class_is_instance_fast,
+                    &[emit.ctx_ptr, bci_val, cls, obj],
+                );
+                let res = builder.inst_results(call)[0];
+                emit.shadow.unlink_if_leaf(builder, leaf_prev);
+                emit.emit_pending_exception_check(builder, bci);
+                builder.ins().jump(done_blk, &[BlockArg::Value(res)]);
+
+                builder.seal_block(done_blk);
+                builder.switch_to_block(done_blk);
+                let out = builder.block_params(done_blk)[0];
+                return stack.push_int(builder, out);
+            }
+            KnownIntrinsic::ObjectGetClass => {
+                let obj = stack.pop_object(builder)?;
+                let refs = stack_live_refs(stack);
+                emit.emit_null_check(builder, locals, &refs, obj, bci)?;
+                let leaf_prev = emit
+                    .shadow
+                    .spill_and_link(builder, locals, &refs, &[obj], bci)?;
+                let bci_val = builder.ins().iconst(types::I32, bci as i64);
+                let call = builder.ins().call(
+                    emit.helpers.object_get_class_fast,
+                    &[emit.ctx_ptr, bci_val, obj],
+                );
+                let mirror = builder.inst_results(call)[0];
+                emit.shadow.unlink_if_leaf(builder, leaf_prev);
+                emit.emit_pending_exception_check(builder, bci);
+                return stack.push_object(builder, mirror);
+            }
+            KnownIntrinsic::ClassIsPrimitive => {
+                let cls = stack.pop_object(builder)?;
+                let refs = stack_live_refs(stack);
+                emit.emit_null_check(builder, locals, &refs, cls, bci)?;
+                let leaf_prev = emit
+                    .shadow
+                    .spill_and_link(builder, locals, &refs, &[cls], bci)?;
+                let bci_val = builder.ins().iconst(types::I32, bci as i64);
+                let call = builder.ins().call(
+                    emit.helpers.class_is_primitive_fast,
+                    &[emit.ctx_ptr, bci_val, cls],
+                );
+                let res = builder.inst_results(call)[0];
+                emit.shadow.unlink_if_leaf(builder, leaf_prev);
+                emit.emit_pending_exception_check(builder, bci);
+                return stack.push_int(builder, res);
+            }
+            KnownIntrinsic::ClassIsArray => {
+                let cls = stack.pop_object(builder)?;
+                let refs = stack_live_refs(stack);
+                emit.emit_null_check(builder, locals, &refs, cls, bci)?;
+                let leaf_prev = emit
+                    .shadow
+                    .spill_and_link(builder, locals, &refs, &[cls], bci)?;
+                let bci_val = builder.ins().iconst(types::I32, bci as i64);
+                let call = builder.ins().call(
+                    emit.helpers.class_is_array_fast,
+                    &[emit.ctx_ptr, bci_val, cls],
+                );
+                let res = builder.inst_results(call)[0];
+                emit.shadow.unlink_if_leaf(builder, leaf_prev);
+                emit.emit_pending_exception_check(builder, bci);
+                return stack.push_int(builder, res);
+            }
             KnownIntrinsic::ObjectInit => {
                 let recv = stack.pop_object(builder)?;
                 if !emit

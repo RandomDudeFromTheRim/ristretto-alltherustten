@@ -1,5 +1,6 @@
 use crate::{Result, Thread, VM};
 use ahash::{AHashMap, AHashSet};
+use dashmap::DashMap;
 use portable_atomic::{AtomicBool, AtomicU64, Ordering};
 use ristretto_classfile::{JAVA_8, JavaStr};
 use ristretto_classloader::{
@@ -181,7 +182,7 @@ impl PendingUnload {
 /// unreachable loaders, classes, mirrors, and self-referential static fields collect cleanly.
 #[derive(Debug, Default)]
 pub struct ClassRegistry {
-    mirrors: RwLock<AHashMap<ObjectId, Arc<Class>>>,
+    mirrors: DashMap<ObjectId, Arc<Class>, ahash::RandomState>,
     named_packages: RwLock<AHashMap<ObjectId, LoaderPackageModules>>,
     loaders: RwLock<AHashMap<ObjectId, Arc<ClassLoader>>>,
     initiated_classes: RwLock<AHashMap<ObjectId, InitiatingLoaderClasses>>,
@@ -209,10 +210,12 @@ impl ClassRegistry {
     /// Releases mirror, loader, package, initiated-class, and static roots when their owning VM
     /// shuts down. Classes without instances must participate as well as allocation metadata owners.
     pub fn release_heap_roots(&self) {
-        let classes: Vec<_> = {
-            let mut mirrors = self.mirrors.write();
-            mirrors.drain().map(|(_, class)| class).collect()
-        };
+        let classes: Vec<_> = self
+            .mirrors
+            .iter()
+            .map(|entry| Arc::clone(entry.value()))
+            .collect();
+        self.mirrors.clear();
         let loaders: Vec<_> = {
             let mut loaders = self.loaders.write();
             loaders.drain().map(|(_, loader)| loader).collect()
@@ -348,7 +351,7 @@ impl ClassRegistry {
         };
         let id = reference.identity();
         if !class.is_unloadable() {
-            self.mirrors.write().insert(id, class);
+            self.mirrors.insert(id, class);
             return;
         }
         // Create weak handle and execute SATB shade OUTSIDE all registry locks to preserve the
@@ -359,7 +362,7 @@ impl ClassRegistry {
             class.sync_type_table_mirrors(&gc);
         }
         let mirror_weak = reference.downgrade();
-        self.mirrors.write().insert(id, class.clone());
+        self.mirrors.insert(id, class.clone());
         self.insert_unloadable_mirror(class, id, mirror_header, mirror_weak);
     }
 
@@ -445,7 +448,9 @@ impl ClassRegistry {
         let Value::Object(Some(reference)) = mirror else {
             return None;
         };
-        self.mirrors.read().get(&(reference.identity())).cloned()
+        self.mirrors
+            .get(&reference.identity())
+            .map(|entry| Arc::clone(entry.value()))
     }
 
     /// Recover the exact definition represented by a Java mirror's stable [`ObjectId`]
@@ -453,13 +458,27 @@ impl ClassRegistry {
     #[inline]
     #[must_use]
     pub fn class_by_identity(&self, id: ObjectId) -> Option<Arc<Class>> {
-        self.mirrors.read().get(&id).cloned()
+        self.mirrors
+            .get(&id)
+            .map(|entry| Arc::clone(entry.value()))
+    }
+
+    /// Inspects the [`Class`] represented by a Java mirror's stable [`ObjectId`] in place with
+    /// zero `Arc<Class>` reference-count updates.
+    #[inline]
+    #[must_use]
+    pub fn with_class_by_identity<R>(&self, id: ObjectId, f: impl FnOnce(&Class) -> R) -> Option<R> {
+        let entry = self.mirrors.get(&id)?;
+        Some(f(entry.value()))
     }
 
     /// Return all classes that have registered canonical Java mirrors.
     #[must_use]
     pub fn all_mirrors(&self) -> Vec<Arc<Class>> {
-        self.mirrors.read().values().cloned().collect()
+        self.mirrors
+            .iter()
+            .map(|entry| Arc::clone(entry.value()))
+            .collect()
     }
 
     /// Return all non-builtin custom class loaders registered with this VM.
@@ -1006,10 +1025,9 @@ impl ClassRegistry {
             return pending;
         }
         if !pending.dead_classes.is_empty() {
-            let mut mirrors = self.mirrors.write();
             for (mirror_id, _) in &pending.dead_classes {
                 if let Some(id) = mirror_id {
-                    mirrors.remove(id);
+                    self.mirrors.remove(id);
                 }
             }
         }

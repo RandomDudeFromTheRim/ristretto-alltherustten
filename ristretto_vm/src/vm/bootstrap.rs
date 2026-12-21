@@ -221,6 +221,7 @@ impl VM {
                     vector_type_ids: Box::default(),
                     vector_support_loaded: std::sync::atomic::AtomicBool::new(false),
                     exit_state: OnceLock::new(),
+                    class_registry: OnceLock::new(),
                     monitor_registry,
                     jvmti: Arc::new(crate::jvmti::JvmtiManager::new()),
                     #[cfg(not(target_family = "wasm"))]

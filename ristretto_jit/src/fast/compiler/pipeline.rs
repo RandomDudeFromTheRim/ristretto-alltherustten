@@ -1094,14 +1094,29 @@ fn precount_method(
                                 | super::KnownIntrinsic::ThreadCurrentThread
                                 | super::KnownIntrinsic::SystemIdentityHashCode
                                 | super::KnownIntrinsic::ObjectHashCodeSpecial
+                                | super::KnownIntrinsic::ClassIsInstance
+                                | super::KnownIntrinsic::ObjectGetClass
+                                | super::KnownIntrinsic::ClassIsPrimitive
+                                | super::KnownIntrinsic::ClassIsArray
                         ) {
                             state.has_unfolded_ic_slow = true;
                             if is_hot {
                                 state.has_hot_unfolded_ic_slow = true;
                             }
-                            if matches!(intr, super::KnownIntrinsic::SystemArraycopy) {
-                                // `System.arraycopy` roots `src` & `dst` on the shadow frame.
+                            if matches!(
+                                intr,
+                                super::KnownIntrinsic::SystemArraycopy
+                                    | super::KnownIntrinsic::ClassIsInstance
+                            ) {
+                                // `System.arraycopy` and `Class.isInstance` root 2 reference args.
                                 self_max_call_args = self_max_call_args.max(2);
+                            } else if matches!(
+                                intr,
+                                super::KnownIntrinsic::ObjectGetClass
+                                    | super::KnownIntrinsic::ClassIsPrimitive
+                                    | super::KnownIntrinsic::ClassIsArray
+                            ) {
+                                self_max_call_args = self_max_call_args.max(1);
                             }
                         }
                         continue;
@@ -2175,6 +2190,71 @@ impl FastCompiler {
         ))
     }
 
+    /// Compiles a native inline Cranelift trampoline for `java/lang/Object.hashCode()I` that
+    /// reads `ObjectHeader.mark_word` and executes the 7-op SplitMix64 identity hash inline
+    /// without crossing `jit_fast_call_sync_intrinsic`, falling back to `jit_fast_identity_hash_slow`
+    /// only when the object's identity hash bit is unset.
+    ///
+    /// # Errors
+    /// Returns an error if Cranelift compilation or arena publication fails.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn compile_object_hashcode_trampoline(
+        &self,
+        mark_word_offset: u32,
+        helper_symbols: &[(&str, *const u8)],
+    ) -> Result<FastFunction> {
+        let arena = self.get_or_init_arena(helper_symbols)?;
+        let target_isa = self.target_isa.as_ref();
+        let (signature, mut module_ctx) = build_object_hashcode_trampoline_ir(
+            CompileTarget::Native(target_isa),
+            arena.helper_decls(),
+            mark_word_offset,
+        )?;
+        let mut ctrl_plane = codegen::control::ControlPlane::default();
+        let (alignment, code_bytes) = {
+            let compiled = module_ctx
+                .compile(target_isa, &mut ctrl_plane)
+                .map_err(|error| {
+                    InternalError(format!(
+                        "fast JIT Object.hashCode trampoline compilation failed: {error:?}"
+                    ))
+                })?;
+            (
+                u64::from(compiled.buffer.min_alignment),
+                compiled.code_buffer().len(),
+            )
+        };
+        let compiled_code = module_ctx
+            .compiled_code()
+            .ok_or_else(|| InternalError("missing compiled hashCode code buffer".to_owned()))?;
+        let code = arena.publish_compiled_function(
+            &signature,
+            &module_ctx.func,
+            alignment,
+            compiled_code.code_buffer(),
+            compiled_code.buffer.relocs(),
+        )?;
+        let ic_table = Arc::new(FastIcTable::with_extended(
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            Vec::new(),
+        ));
+        Ok(FastFunction::new(
+            code,
+            code_bytes,
+            vec![FastValueKind::Object],
+            FastValueKind::Int,
+            ic_table,
+            arena,
+        ))
+    }
+
     /// Compiles a generic fast-JIT trampoline for any synchronous (or `FastSync`) VM intrinsic
     /// into a live WebAssembly [`FastFunction`].
     ///
@@ -2233,6 +2313,168 @@ impl FastCompiler {
             Arc::clone(&self.wasm_host),
         ))
     }
+
+    /// Compiles an inline WebAssembly trampoline for `java/lang/Object.hashCode()I`.
+    ///
+    /// # Errors
+    /// Returns an error if IR verification, Wasm lowering, or host module compilation fails.
+    #[cfg(target_family = "wasm")]
+    pub fn compile_object_hashcode_trampoline(
+        &self,
+        mark_word_offset: u32,
+        helper_symbols: &[(&str, *const u8)],
+    ) -> Result<FastFunction> {
+        let (_signature, mut module_ctx) = build_object_hashcode_trampoline_ir(
+            CompileTarget::Wasm32(&self.target),
+            &self.helper_decls,
+            mark_word_offset,
+        )?;
+        let helper_slots = self.wasm_helper_slot_map(helper_symbols);
+        let wasm_bytes = compile_clif_to_wasm(
+            &mut module_ctx,
+            &self.target,
+            &self.helper_decls,
+            &helper_slots,
+            WasmEmitOptions {
+                enable_exc_tag: false,
+            },
+        )?;
+        let table_slot = self
+            .wasm_host
+            .compile_module(&wasm_bytes)
+            .map_err(InternalError)?;
+        self.stats
+            .compiled_functions
+            .fetch_add(1, Ordering::Relaxed);
+        let ic_table = Arc::new(FastIcTable::with_extended(
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            Vec::new(),
+        ));
+        Ok(FastFunction::new_wasm(
+            table_slot,
+            wasm_bytes.len(),
+            vec![FastValueKind::Object],
+            FastValueKind::Int,
+            ic_table,
+            Arc::clone(&self.wasm_host),
+        ))
+    }
+}
+
+fn build_object_hashcode_trampoline_ir(
+    target: CompileTarget<'_>,
+    helper_decls: &HelperDecls,
+    mark_word_offset: u32,
+) -> Result<(Signature, codegen::Context)> {
+    use crate::fast::abi::header_bits;
+
+    let ptr_type = target.pointer_type();
+    let call_conv = target.default_call_conv();
+
+    let mut signature = Signature::new(call_conv);
+    signature.params.push(AbiParam::new(ptr_type));
+    signature.params.push(AbiParam::new(types::I64));
+    signature.returns.push(AbiParam::new(types::I64));
+
+    let mut module_ctx = codegen::Context::new();
+    module_ctx.func.signature = signature.clone();
+    module_ctx.func.name = UserFuncName::default();
+
+    {
+        let mut fb_ctx = FunctionBuilderContext::new();
+        let mut builder = FunctionBuilder::new(&mut module_ctx.func, &mut fb_ctx);
+        let identity_hash_slow = helper_decls.import_identity_hash_slow(builder.func);
+
+        let entry = builder.create_block();
+        builder.append_block_params_for_function_params(entry);
+        builder.switch_to_block(entry);
+        builder.seal_block(entry);
+
+        let ctx_ptr = builder.block_params(entry)[0];
+        let obj = builder.block_params(entry)[1];
+
+        let non_null_blk = builder.create_block();
+        let null_blk = builder.create_block();
+        builder.set_cold_block(null_blk);
+        builder.ins().brif(obj, non_null_blk, &[], null_blk, &[]);
+        builder.seal_block(null_blk);
+        builder.seal_block(non_null_blk);
+
+        builder.switch_to_block(null_blk);
+        let zero = builder.ins().iconst(types::I64, 0);
+        builder.ins().return_(&[zero]);
+
+        builder.switch_to_block(non_null_blk);
+        let obj_ptr = i64_to_ptr(&mut builder, ptr_type, obj);
+        let mw_addr = if mark_word_offset == 0 {
+            obj_ptr
+        } else {
+            builder
+                .ins()
+                .iadd_imm_s(obj_ptr, i64::from(mark_word_offset))
+        };
+        let mw = builder
+            .ins()
+            .atomic_load(types::I64, MemFlagsData::trusted(), mw_addr);
+        let has_hash = builder
+            .ins()
+            .band_imm_s(mw, header_bits::HASH_BIT as i64);
+        let fast_blk = builder.create_block();
+        let slow_blk = builder.create_block();
+        builder.set_cold_block(slow_blk);
+        builder.ins().brif(has_hash, fast_blk, &[], slow_blk, &[]);
+        builder.seal_block(fast_blk);
+        builder.seal_block(slow_blk);
+
+        builder.switch_to_block(fast_blk);
+        let id = builder
+            .ins()
+            .ushr_imm_u(mw, i64::from(header_bits::ID_HASH_SHIFT));
+        let c1 = builder
+            .ins()
+            .iconst(types::I64, 0x9e37_79b9_7f4a_7c15_u64 as i64);
+        let c2 = builder
+            .ins()
+            .iconst(types::I64, 0xbf58_476d_1ce4_e5b9_u64 as i64);
+        let c3 = builder
+            .ins()
+            .iconst(types::I64, 0x94d0_49bb_1331_11eb_u64 as i64);
+        let h = builder.ins().imul(id, c1);
+        let t1 = builder.ins().ushr_imm_u(h, 30);
+        let h = builder.ins().bxor(h, t1);
+        let h = builder.ins().imul(h, c2);
+        let t2 = builder.ins().ushr_imm_u(h, 27);
+        let h = builder.ins().bxor(h, t2);
+        let h = builder.ins().imul(h, c3);
+        let t3 = builder.ins().ushr_imm_u(h, 31);
+        let h = builder.ins().bxor(h, t3);
+        let hi = builder.ins().ushr_imm_u(h, 32);
+        let folded = builder.ins().bxor(h, hi);
+        let h31 = builder.ins().band_imm_s(folded, 0x7fff_ffff_i64);
+        builder.ins().return_(&[h31]);
+
+        builder.switch_to_block(slow_blk);
+        let call = builder.ins().call(identity_hash_slow, &[ctx_ptr, obj]);
+        let slow_h32 = builder.inst_results(call)[0];
+        let slow_h64 = builder.ins().uextend(types::I64, slow_h32);
+        builder.ins().return_(&[slow_h64]);
+
+        builder.finalize(target.frontend_config());
+    }
+
+    if let Err(errors) = codegen::verify_function(&module_ctx.func, target.flags_or_isa()) {
+        return Err(InternalError(format!(
+            "fast JIT Object.hashCode trampoline IR verification failed: {errors}"
+        )));
+    }
+    Ok((signature, module_ctx))
 }
 
 fn build_helper_slot_map<'a>(

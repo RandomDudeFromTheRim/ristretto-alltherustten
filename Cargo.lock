@@ -4968,6 +4968,7 @@ dependencies = [
  "ahash",
  "anstyle",
  "clap",
+ "mimalloc",
  "os_info",
  "ristretto_classfile",
  "ristretto_classloader",
@@ -5336,6 +5337,7 @@ version = "0.37.0"
 dependencies = [
  "ahash",
  "bitflags 2.13.2",
+ "dashmap",
  "futures-util",
  "portable-atomic",
  "ristretto_classfile",

@@ -1,6 +1,8 @@
 use ristretto_classfile::VersionSpecification::{GreaterThanOrEqual, LessThanOrEqual};
 use ristretto_classfile::{JAVA_8, JAVA_11, JAVA_17, JAVA_21};
-use ristretto_classloader::{GcObject, JavaReferenceField, Value};
+use ristretto_classloader::{
+    BorrowedReturn, BorrowedValue, GcObject, JavaReferenceField, Value,
+};
 use ristretto_macros::intrinsic_method;
 use ristretto_types::{Parameters, Result};
 use ristretto_types::{Thread, VM};
@@ -20,10 +22,21 @@ pub fn clear_0<T: Thread + 'static>(
     Ok(None)
 }
 
+pub fn get_0_fast<T: Thread + 'static>(
+    _thread: &Arc<T>,
+    args: &[BorrowedValue<'_>],
+) -> Result<Option<BorrowedReturn>> {
+    let [BorrowedValue::Object(Some(reference))] = args else {
+        return Ok(None);
+    };
+    Ok(Some(reference.read_referent_raw()?))
+}
+
 // JDK-8352565 was backported to 21.0.13 and 25.0.5; earlier updates lack get0().
 #[intrinsic_method(
     "java/lang/ref/Reference.get0()Ljava/lang/Object;",
-    GreaterThanOrEqual(JAVA_21)
+    GreaterThanOrEqual(JAVA_21),
+    fast_sync = get_0_fast
 )]
 pub fn get_0<T: Thread + 'static>(
     _thread: Arc<T>,
@@ -75,9 +88,21 @@ pub fn has_reference_pending_list<T: Thread + 'static>(
     )))
 }
 
+pub fn refers_to_0_fast<T: Thread + 'static>(
+    _thread: &Arc<T>,
+    args: &[BorrowedValue<'_>],
+) -> Result<Option<BorrowedReturn>> {
+    let [BorrowedValue::Object(Some(reference)), BorrowedValue::Object(target)] = args else {
+        return Ok(None);
+    };
+    let refers_to = reference.referent_refers_to_raw(*target)?;
+    Ok(Some(BorrowedReturn::Int(i32::from(refers_to))))
+}
+
 #[intrinsic_method(
     "java/lang/ref/Reference.refersTo0(Ljava/lang/Object;)Z",
-    GreaterThanOrEqual(JAVA_17)
+    GreaterThanOrEqual(JAVA_17),
+    fast_sync = refers_to_0_fast
 )]
 pub fn refers_to_0<T: Thread + 'static>(
     _thread: Arc<T>,

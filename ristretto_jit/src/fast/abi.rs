@@ -2611,6 +2611,10 @@ pub mod symbols {
     pub const CURRENT_THREAD_SLOW: &str = "jit_fast_current_thread_slow";
     pub const IDENTITY_HASH_SLOW: &str = "jit_fast_identity_hash_slow";
     pub const ARRAYCOPY_FAST: &str = "jit_fast_arraycopy";
+    pub const CLASS_IS_INSTANCE_FAST: &str = "jit_fast_class_is_instance";
+    pub const OBJECT_GET_CLASS_FAST: &str = "jit_fast_object_get_class";
+    pub const CLASS_IS_PRIMITIVE_FAST: &str = "jit_fast_class_is_primitive";
+    pub const CLASS_IS_ARRAY_FAST: &str = "jit_fast_class_is_array";
     pub const DEOPT_TRAP: &str = "jit_fast_deopt_trap";
     pub const FREM: &str = "__ristretto_frem";
     pub const DREM: &str = "__ristretto_drem";

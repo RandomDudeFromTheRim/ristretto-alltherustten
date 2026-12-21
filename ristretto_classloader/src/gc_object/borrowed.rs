@@ -1,16 +1,23 @@
 //! Zero-refcount borrowed flat-heap object views for synchronous intrinsic fast paths.
 
+use super::array_ops::{
+    raw_compare_exchange_bytes, raw_read_primitive_bytes_ordered, raw_write_primitive_bytes_ordered,
+};
 use super::{
     GcObject, flat_arraycopy_prim_raw, flat_arraycopy_ref_raw, flat_header_class_ref,
+    flat_read_field_ordered, flat_write_field_ordered, flat_write_ref_elem_ordered,
     primitive_array_element_size,
 };
-use crate::Error::InvalidValueType;
-use crate::{Result, Value};
+use crate::Error::{FieldNotFound, InvalidValueType};
+use crate::{FlatFieldKind, JavaReferenceField, RawFieldValue, Result, Value};
+use portable_atomic::{AtomicI8, AtomicI16, AtomicI32, AtomicI64, AtomicU16};
 use ristretto_gc::{
-    FlatObjectKind, GarbageCollector, HeapRef, ObjectHeader, ObjectId, TYPE_ID_DOUBLE_ARRAY,
+    FlatObjectKind, GarbageCollector, HEADER_SIZE, HeapRef, ObjectHeader, ObjectId,
+    TYPE_ID_DOUBLE_ARRAY,
 };
 use std::fmt::{self, Debug};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicPtr, Ordering};
 
 /// Non-owning, `Copy` view of a live flat Immix object or array already rooted by an active caller
 /// frame (`FastShadowFrame`, interpreter `OperandStack`, or owning `GcObject`).
@@ -241,7 +248,7 @@ impl<'a> BorrowedObject<'a> {
         let class = self.class_ref()?;
         let slot = class.field_offset(field_name).ok()?;
         let (byte_offset, kind) = class.field_byte_offset(slot).ok()?;
-        if kind != crate::FlatFieldKind::Long {
+        if kind != FlatFieldKind::Long {
             return None;
         }
         // SAFETY: `self.header` is live, rooted, and an instance of `class`.
@@ -255,7 +262,7 @@ impl<'a> BorrowedObject<'a> {
                 false,
             )
         } {
-            crate::RawFieldValue::Long(v) => Some(v),
+            RawFieldValue::Long(v) => Some(v),
             _ => None,
         }
     }
@@ -273,6 +280,519 @@ impl<'a> BorrowedObject<'a> {
                 .try_alloc_flat_clone_fast_rooted(HeapRef(self.header))?
         };
         Some(GcObject::from_owned_root(self.collector, dst, slot))
+    }
+
+    /// Returns the total payload byte length if this object is a flat primitive array.
+    #[inline]
+    #[must_use]
+    pub fn primitive_array_byte_len(self) -> Option<usize> {
+        let elem_size = primitive_array_element_size(self.type_id())?;
+        Some(self.array_length().saturating_mul(elem_size))
+    }
+
+    /// Zero-root ordered primitive byte read on a flat primitive array.
+    ///
+    /// # Errors
+    /// Returns an error if `start` is outside the primitive array byte bounds.
+    #[inline]
+    pub fn read_primitive_bytes_ordered<const N: usize>(
+        self,
+        start: usize,
+        ordering: Ordering,
+        atomic_unaligned: bool,
+    ) -> Result<Option<[u8; N]>> {
+        // SAFETY: `self.header` is live and rooted by caller for `'a`.
+        unsafe { raw_read_primitive_bytes_ordered(self.header, start, ordering, atomic_unaligned) }
+    }
+
+    /// Zero-root ordered primitive byte write on a flat primitive array.
+    ///
+    /// # Errors
+    /// Returns an error if `[start, start + N)` exceeds the primitive array byte bounds.
+    #[inline]
+    pub fn write_primitive_bytes_ordered<const N: usize>(
+        self,
+        start: usize,
+        bytes: [u8; N],
+        ordering: Ordering,
+        atomic_unaligned: bool,
+    ) -> Result<Option<()>> {
+        // SAFETY: `self.header` is live and rooted by caller for `'a`.
+        unsafe {
+            raw_write_primitive_bytes_ordered(self.header, start, bytes, ordering, atomic_unaligned)
+        }
+    }
+
+    /// Zero-root atomic byte CAS on a flat primitive array.
+    ///
+    /// # Errors
+    /// Returns an error if `start` is outside the primitive array byte bounds.
+    #[inline]
+    pub fn compare_exchange_bytes<const N: usize>(
+        self,
+        start: usize,
+        expected: [u8; N],
+        replacement: [u8; N],
+    ) -> Result<Option<[u8; N]>> {
+        // SAFETY: `self.header` is live and rooted by caller for `'a`.
+        unsafe { raw_compare_exchange_bytes(self.header, start, expected, replacement) }
+    }
+
+    /// Zero-root ordered read of a reference array element.
+    ///
+    /// Returns `None` if `index` is out of bounds.
+    #[inline]
+    #[must_use]
+    pub fn read_ref_array_ordered_raw(self, index: usize, ordering: Ordering) -> Option<BorrowedReturn> {
+        if index >= self.array_length() {
+            return None;
+        }
+        let ref_ord = if matches!(ordering, Ordering::SeqCst) {
+            Ordering::SeqCst
+        } else {
+            Ordering::Acquire
+        };
+        let base = ObjectHeader::payload_ptr(self.header);
+        // SAFETY: `index < self.array_length()` inside live rooted reference array.
+        let raw = unsafe { (&*base.cast::<AtomicPtr<ObjectHeader>>().add(index)).load(ref_ord) };
+        if raw.is_null() {
+            if self.collector.has_foreign_slots() {
+                let byte_offset = HEADER_SIZE + index * size_of::<HeapRef>();
+                if let Some(any) = self.collector.get_foreign_slot(self.header, byte_offset)
+                    && let Some(obj) = any.downcast_ref::<GcObject>()
+                {
+                    return Some(BorrowedReturn::Object(obj.clone()));
+                }
+            }
+            Some(BorrowedReturn::Null)
+        } else {
+            Some(BorrowedReturn::PinnedHeader(raw))
+        }
+    }
+
+    /// Zero-root ordered write of a reference array element.
+    ///
+    /// Returns `Ok(false)` when foreign slots are active and callers should fall back to the
+    /// owning write path.
+    ///
+    /// # Errors
+    /// Returns an error if `index` is out of bounds.
+    #[inline]
+    pub fn write_ref_array_ordered_raw(
+        self,
+        index: usize,
+        value: Option<Self>,
+        ordering: Ordering,
+    ) -> Result<bool> {
+        let len = self.array_length();
+        if index >= len {
+            return Err(InvalidValueType(format!(
+                "Array index {index} out of bounds for length {len}"
+            )));
+        }
+        if self.collector.has_foreign_slots() {
+            return Ok(false);
+        }
+        let href = value.map_or(HeapRef::NULL, |v| HeapRef(v.header));
+        // SAFETY: `index < len`, `self.header` and `value` are live and rooted for `'a`.
+        unsafe {
+            flat_write_ref_elem_ordered(self.collector, self.header, index, href, ordering);
+        }
+        Ok(true)
+    }
+
+    /// Zero-root ordered read of an instance field slot, returning [`BorrowedReturn`] directly
+    /// with zero `GlobalRoots` churn.
+    ///
+    /// # Errors
+    /// Returns an error if this object is not a class instance or `slot` is out of range.
+    #[inline]
+    pub fn read_slot_ordered_raw(self, slot: usize, ordering: Ordering) -> Result<BorrowedReturn> {
+        let Some(class) = self.class_ref() else {
+            return Err(InvalidValueType("Expected class instance".to_owned()));
+        };
+        let layout = class.instance_layout()?;
+        let byte_offset = *layout.slot_offsets.get(slot).ok_or_else(|| FieldNotFound {
+            class_name: class.name().to_owned(),
+            field_name: slot.to_string(),
+        })?;
+        let kind = *layout.slot_kinds.get(slot).ok_or_else(|| FieldNotFound {
+            class_name: class.name().to_owned(),
+            field_name: slot.to_string(),
+        })?;
+        let volatile = layout.fields.get(slot).is_some_and(|f| {
+            f.access_flags()
+                .contains(ristretto_classfile::FieldAccessFlags::VOLATILE)
+        });
+        let is_referent =
+            layout.reference_kind.is_some() && layout.referent_byte_offset == Some(byte_offset);
+        let ord = if volatile { Ordering::SeqCst } else { ordering };
+        // SAFETY: `self.header` is live and rooted for `'a` with validated field at `byte_offset`.
+        let raw = unsafe {
+            flat_read_field_ordered(
+                self.collector,
+                self.header,
+                byte_offset,
+                kind,
+                ord,
+                is_referent,
+            )
+        };
+        Ok(match raw {
+            RawFieldValue::Int(v) => BorrowedReturn::Int(v),
+            RawFieldValue::Long(v) => BorrowedReturn::Long(v),
+            RawFieldValue::Float(v) => BorrowedReturn::Float(v),
+            RawFieldValue::Double(v) => BorrowedReturn::Double(v),
+            RawFieldValue::Object(href) if href.is_null() => BorrowedReturn::Null,
+            RawFieldValue::Object(href) => BorrowedReturn::PinnedHeader(href.0),
+        })
+    }
+
+    /// Zero-root ordered write of an instance field slot from a [`BorrowedValue`], preserving
+    /// Unsafe bit-reinterpretation between `int`/`float` and `long`/`double` plus SATB + card
+    /// write barriers.
+    ///
+    /// # Errors
+    /// Returns an error if `slot` is out of range or `value` is incompatible with the field kind.
+    #[inline]
+    #[expect(
+        clippy::cast_possible_wrap,
+        clippy::cast_sign_loss,
+        reason = "Unsafe float/int and double/long bit reinterpretation preserves exact IEEE-754 bits"
+    )]
+    pub fn write_slot_ordered_raw(
+        self,
+        slot: usize,
+        value: BorrowedValue<'_>,
+        ordering: Ordering,
+    ) -> Result<()> {
+        let Some(class) = self.class_ref() else {
+            return Err(InvalidValueType("Expected class instance".to_owned()));
+        };
+        let layout = class.instance_layout()?;
+        let byte_offset = *layout.slot_offsets.get(slot).ok_or_else(|| FieldNotFound {
+            class_name: class.name().to_owned(),
+            field_name: slot.to_string(),
+        })?;
+        let kind = *layout.slot_kinds.get(slot).ok_or_else(|| FieldNotFound {
+            class_name: class.name().to_owned(),
+            field_name: slot.to_string(),
+        })?;
+        let volatile = layout.fields.get(slot).is_some_and(|f| {
+            f.access_flags()
+                .contains(ristretto_classfile::FieldAccessFlags::VOLATILE)
+        });
+        let is_referent =
+            layout.reference_kind.is_some() && layout.referent_byte_offset == Some(byte_offset);
+        let raw = match (kind, value) {
+            (
+                FlatFieldKind::Boolean
+                | FlatFieldKind::Byte
+                | FlatFieldKind::Char
+                | FlatFieldKind::Short
+                | FlatFieldKind::Int,
+                BorrowedValue::Int(v),
+            ) => RawFieldValue::Int(v),
+            (FlatFieldKind::Int, BorrowedValue::Float(v)) => {
+                RawFieldValue::Int(v.to_bits() as i32)
+            }
+            (FlatFieldKind::Float, BorrowedValue::Float(v)) => RawFieldValue::Float(v),
+            (FlatFieldKind::Float, BorrowedValue::Int(v)) => {
+                RawFieldValue::Float(f32::from_bits(v as u32))
+            }
+            (FlatFieldKind::Long, BorrowedValue::Long(v)) => RawFieldValue::Long(v),
+            (FlatFieldKind::Long, BorrowedValue::Double(v)) => {
+                RawFieldValue::Long(v.to_bits() as i64)
+            }
+            (FlatFieldKind::Double, BorrowedValue::Double(v)) => RawFieldValue::Double(v),
+            (FlatFieldKind::Double, BorrowedValue::Long(v)) => {
+                RawFieldValue::Double(f64::from_bits(v as u64))
+            }
+            (FlatFieldKind::Reference, BorrowedValue::Object(obj)) => {
+                RawFieldValue::Object(obj.map_or(HeapRef::NULL, |o| HeapRef(o.header)))
+            }
+            _ => {
+                return Err(InvalidValueType(format!(
+                    "Incompatible Unsafe write value for slot {slot} ({kind:?})"
+                )));
+            }
+        };
+        let ord = if volatile { Ordering::SeqCst } else { ordering };
+        // SAFETY: `self.header` and any reference inside `raw` are live and rooted for `'a`.
+        unsafe {
+            flat_write_field_ordered(
+                self.collector,
+                self.header,
+                byte_offset,
+                kind,
+                raw,
+                ord,
+                is_referent,
+            )
+        }
+    }
+
+    /// Zero-root hardware atomic CAS on an `int`/subword instance field slot.
+    ///
+    /// # Errors
+    /// Returns an error if `slot` is out of range or not an integer/float field.
+    #[inline]
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "subword atomic CAS narrowing"
+    )]
+    pub fn compare_exchange_int_slot(
+        self,
+        slot: usize,
+        expected: i32,
+        new: i32,
+        mask: i32,
+    ) -> Result<i32> {
+        let Some(class) = self.class_ref() else {
+            return Err(InvalidValueType("Expected class instance".to_owned()));
+        };
+        let (byte_offset, kind) = class.field_byte_offset(slot)?;
+        // SAFETY: `byte_offset` is naturally aligned inside live rooted `self.header`.
+        let ptr = unsafe { self.header.cast::<u8>().add(byte_offset as usize) };
+        match kind {
+            FlatFieldKind::Int | FlatFieldKind::Float => {
+                // SAFETY: 4-byte aligned.
+                let atom = unsafe { &*ptr.cast::<AtomicI32>() };
+                let mut cur = atom.load(Ordering::Acquire);
+                loop {
+                    if (cur & mask) != (expected & mask) {
+                        return Ok(cur);
+                    }
+                    let next = (cur & !mask) | (new & mask);
+                    match atom.compare_exchange_weak(cur, next, Ordering::SeqCst, Ordering::Acquire)
+                    {
+                        Ok(old) => return Ok(old),
+                        Err(obs) => cur = obs,
+                    }
+                }
+            }
+            FlatFieldKind::Short => {
+                // SAFETY: 2-byte aligned.
+                let atom = unsafe { &*ptr.cast::<AtomicI16>() };
+                let exp16 = (expected & mask) as i16;
+                let new16 = (new & mask) as i16;
+                match atom.compare_exchange(exp16, new16, Ordering::SeqCst, Ordering::Acquire) {
+                    Ok(old) | Err(old) => Ok(i32::from(old)),
+                }
+            }
+            FlatFieldKind::Char => {
+                // SAFETY: 2-byte aligned.
+                let atom = unsafe { &*ptr.cast::<AtomicU16>() };
+                let exp16 = (expected & mask) as u16;
+                let new16 = (new & mask) as u16;
+                match atom.compare_exchange(exp16, new16, Ordering::SeqCst, Ordering::Acquire) {
+                    Ok(old) | Err(old) => Ok(i32::from(old)),
+                }
+            }
+            FlatFieldKind::Byte | FlatFieldKind::Boolean => {
+                // SAFETY: 1-byte aligned.
+                let atom = unsafe { &*ptr.cast::<AtomicI8>() };
+                let exp8 = if kind == FlatFieldKind::Boolean {
+                    i8::from((expected & mask) != 0)
+                } else {
+                    (expected & mask) as i8
+                };
+                let new8 = if kind == FlatFieldKind::Boolean {
+                    i8::from((new & mask) != 0)
+                } else {
+                    (new & mask) as i8
+                };
+                match atom.compare_exchange(exp8, new8, Ordering::SeqCst, Ordering::Acquire) {
+                    Ok(old) | Err(old) => Ok(i32::from(old)),
+                }
+            }
+            _ => Err(InvalidValueType(format!(
+                "Invalid integer atomic field kind {kind:?} at slot {slot}"
+            ))),
+        }
+    }
+
+    /// Zero-root hardware atomic CAS on a `long`/`double` instance field slot.
+    ///
+    /// # Errors
+    /// Returns an error if `slot` is out of range or not a 64-bit numeric field.
+    #[inline]
+    pub fn compare_exchange_long_slot(self, slot: usize, expected: i64, new: i64) -> Result<i64> {
+        let Some(class) = self.class_ref() else {
+            return Err(InvalidValueType("Expected class instance".to_owned()));
+        };
+        let (byte_offset, kind) = class.field_byte_offset(slot)?;
+        if !matches!(kind, FlatFieldKind::Long | FlatFieldKind::Double) {
+            return Err(InvalidValueType(format!(
+                "Expected long/double field at slot {slot}, found {kind:?}"
+            )));
+        }
+        // SAFETY: 8-byte aligned inside live rooted `self.header`.
+        let atom = unsafe {
+            &*self
+                .header
+                .cast::<u8>()
+                .add(byte_offset as usize)
+                .cast::<AtomicI64>()
+        };
+        match atom.compare_exchange(expected, new, Ordering::SeqCst, Ordering::Acquire) {
+            Ok(old) | Err(old) => Ok(old),
+        }
+    }
+
+    /// Zero-root hardware atomic CAS on a reference instance field slot with SATB + card barrier.
+    ///
+    /// # Errors
+    /// Returns an error if `slot` is out of range or not a reference field.
+    #[inline]
+    pub fn compare_exchange_ref_slot_raw(
+        self,
+        slot: usize,
+        expected: Option<Self>,
+        replacement: Option<Self>,
+    ) -> Result<(BorrowedReturn, bool)> {
+        let Some(class) = self.class_ref() else {
+            return Err(InvalidValueType("Expected class instance".to_owned()));
+        };
+        let (byte_offset, kind) = class.field_byte_offset(slot)?;
+        if kind != FlatFieldKind::Reference {
+            return Err(InvalidValueType(format!(
+                "Expected reference field at slot {slot}"
+            )));
+        }
+        let expected_ptr = expected.map_or(std::ptr::null_mut(), |o| o.header);
+        let new_ptr = replacement.map_or(std::ptr::null_mut(), |o| o.header);
+        // SAFETY: pointer-aligned inside live rooted `self.header`.
+        let atom = unsafe {
+            &*self
+                .header
+                .cast::<u8>()
+                .add(byte_offset as usize)
+                .cast::<AtomicPtr<ObjectHeader>>()
+        };
+        match atom.compare_exchange(expected_ptr, new_ptr, Ordering::SeqCst, Ordering::Acquire) {
+            Ok(old_ptr) => {
+                if !old_ptr.is_null() || !new_ptr.is_null() {
+                    let slot_addr = (self.header as usize).saturating_add(byte_offset as usize);
+                    self.collector.write_barrier_ref(
+                        HeapRef(self.header),
+                        slot_addr,
+                        HeapRef(old_ptr),
+                    );
+                }
+                let witness = if old_ptr.is_null() {
+                    BorrowedReturn::Null
+                } else {
+                    BorrowedReturn::PinnedHeader(old_ptr)
+                };
+                Ok((witness, true))
+            }
+            Err(actual_ptr) => {
+                let witness = if actual_ptr.is_null() {
+                    BorrowedReturn::Null
+                } else {
+                    BorrowedReturn::PinnedHeader(actual_ptr)
+                };
+                Ok((witness, false))
+            }
+        }
+    }
+
+    /// Zero-root hardware atomic CAS on a reference array element with SATB + card barrier.
+    ///
+    /// # Errors
+    /// Returns an error if `index` is out of bounds.
+    #[inline]
+    pub fn compare_exchange_ref_array_raw(
+        self,
+        index: usize,
+        expected: Option<Self>,
+        replacement: Option<Self>,
+    ) -> Result<(BorrowedReturn, bool)> {
+        let len = self.array_length();
+        if index >= len {
+            return Err(InvalidValueType(format!(
+                "Invalid reference array index {index}"
+            )));
+        }
+        let expected_ptr = expected.map_or(std::ptr::null_mut(), |o| o.header);
+        let new_ptr = replacement.map_or(std::ptr::null_mut(), |o| o.header);
+        // SAFETY: `index < len` inside live rooted reference array.
+        let slot = unsafe {
+            &*ObjectHeader::payload_ptr(self.header)
+                .cast::<AtomicPtr<ObjectHeader>>()
+                .add(index)
+        };
+        match slot.compare_exchange(expected_ptr, new_ptr, Ordering::SeqCst, Ordering::Acquire) {
+            Ok(old_ptr) => {
+                if !old_ptr.is_null() || !new_ptr.is_null() {
+                    let slot_addr = (self.header as usize)
+                        .saturating_add(HEADER_SIZE + index * size_of::<HeapRef>());
+                    self.collector.write_barrier_ref(
+                        HeapRef(self.header),
+                        slot_addr,
+                        HeapRef(old_ptr),
+                    );
+                }
+                let witness = if old_ptr.is_null() {
+                    BorrowedReturn::Null
+                } else {
+                    BorrowedReturn::PinnedHeader(old_ptr)
+                };
+                Ok((witness, true))
+            }
+            Err(actual_ptr) => {
+                let witness = if actual_ptr.is_null() {
+                    BorrowedReturn::Null
+                } else {
+                    BorrowedReturn::PinnedHeader(actual_ptr)
+                };
+                Ok((witness, false))
+            }
+        }
+    }
+
+    /// Zero-root `java.lang.ref.Reference.get0()` preserving concurrent-GC referent resurrection.
+    ///
+    /// # Errors
+    /// Returns an error if this object has no `Reference.referent` field.
+    #[inline]
+    pub fn read_referent_raw(self) -> Result<BorrowedReturn> {
+        let Some(class) = self.class_ref() else {
+            return Err(InvalidValueType("Expected Reference instance".to_owned()));
+        };
+        let slot = class.java_reference_field_slot(JavaReferenceField::Referent)?;
+        let (byte_offset, _) = class.field_byte_offset(slot)?;
+        // SAFETY: `byte_offset` is `Reference.referent` inside live rooted `self.header`.
+        let ptr = unsafe {
+            self.collector
+                .read_referent_barrier(self.header, byte_offset as usize)
+        };
+        if ptr.is_null() {
+            Ok(BorrowedReturn::Null)
+        } else {
+            Ok(BorrowedReturn::PinnedHeader(ptr))
+        }
+    }
+
+    /// Zero-root `java.lang.ref.Reference.refersTo0(target)` without resurrecting the referent.
+    ///
+    /// # Errors
+    /// Returns an error if this object has no `Reference.referent` field.
+    #[inline]
+    pub fn referent_refers_to_raw(self, target: Option<Self>) -> Result<bool> {
+        let Some(class) = self.class_ref() else {
+            return Err(InvalidValueType("Expected Reference instance".to_owned()));
+        };
+        let slot = class.java_reference_field_slot(JavaReferenceField::Referent)?;
+        let (byte_offset, _) = class.field_byte_offset(slot)?;
+        let candidate = target.map_or(std::ptr::null_mut(), |o| o.header);
+        // SAFETY: `byte_offset` is `Reference.referent` inside live rooted `self.header`.
+        Ok(unsafe {
+            self.collector
+                .refers_to_barrier(self.header, byte_offset as usize, candidate)
+        })
     }
 
     /// Promotes this borrowed reference into an owning rooted [`GcObject`].

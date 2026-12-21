@@ -141,6 +141,9 @@ pub struct VM {
     vector_support_loaded: std::sync::atomic::AtomicBool,
     /// Cached `VmExitState` handle avoiding per-slow-path `ResourceManager` `RwLock` lookups.
     exit_state: OnceLock<Arc<ristretto_types::VmExitState>>,
+    /// Cached `ClassRegistry` handle avoiding per-call `ResourceManager` `RwLock` lookups in
+    /// hot `Class.isInstance`/`isPrimitive`/`isArray` helpers.
+    class_registry: OnceLock<Arc<ristretto_types::ClassRegistry>>,
     /// The monitor registry for object monitors.
     monitor_registry: Arc<MonitorRegistry>,
     /// Per-VM JVMTI / JDWP debugging manager (zero overhead when inactive).
@@ -205,6 +208,7 @@ impl Drop for VM {
         for slot in &mut self.fast_throw_exceptions {
             let _ = slot.take();
         }
+        let _ = self.class_registry.take();
         self.garbage_collector.release_vm_roots();
         // Owning handles held by cancelled tasks keep their objects alive until cancellation completes.
         if let Err(error) = self.garbage_collector.stop() {
@@ -878,6 +882,14 @@ impl VM {
             .map(PinnedGcObject::as_borrowed_return)
     }
 
+    #[inline]
+    pub(crate) fn cached_primitive_array_mirror_header(&self, tid: u32) -> Option<*mut ObjectHeader> {
+        self.primitive_array_mirrors
+            .get(tid as usize)
+            .and_then(OnceLock::get)
+            .map(|pinned| pinned.as_borrowed_return().into_raw_bits() as usize as *mut ObjectHeader)
+    }
+
     /// Caches the materialized `java.lang.Class` mirror for a primitive array `type_id` (`1..=8`).
     #[inline]
     pub(crate) fn cache_primitive_array_mirror(&self, tid: u32, mirror: &GcObject) {
@@ -954,6 +966,16 @@ impl VM {
         let state = ristretto_types::VmExitState::for_vm(self).ok()?;
         let _ = self.exit_state.set(state);
         self.exit_state.get()
+    }
+
+    #[inline]
+    pub(crate) fn cached_class_registry(&self) -> Option<&Arc<ristretto_types::ClassRegistry>> {
+        if let Some(reg) = self.class_registry.get() {
+            return Some(reg);
+        }
+        let reg = ristretto_types::ClassRegistry::for_vm(self).ok()?;
+        let _ = self.class_registry.set(reg);
+        self.class_registry.get()
     }
 
     /// Get the method reference cache for caching resolved method refs.

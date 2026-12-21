@@ -231,6 +231,10 @@ pub(crate) struct HelperDecls {
     current_thread_slow: HelperDecl,
     identity_hash_slow: HelperDecl,
     arraycopy_fast: HelperDecl,
+    class_is_instance_fast: HelperDecl,
+    object_get_class_fast: HelperDecl,
+    class_is_primitive_fast: HelperDecl,
+    class_is_array_fast: HelperDecl,
     deopt_trap: HelperDecl,
     frem: HelperDecl,
     drem: HelperDecl,
@@ -249,7 +253,7 @@ impl HelperDecls {
     {
         let ptr = target.pointer_type();
         let call_conv = target.default_call_conv();
-        let mut symbol_names: Vec<&'static str> = Vec::with_capacity(33);
+        let mut symbol_names: Vec<&'static str> = Vec::with_capacity(40);
         let mut decl =
             |name: &'static str, params: &[Type], returns: &[Type]| -> Result<HelperDecl> {
                 let mut sig = Signature::new(call_conv);
@@ -413,6 +417,26 @@ impl HelperDecls {
             ],
             &[],
         )?;
+        let class_is_instance_fast = decl(
+            symbols::CLASS_IS_INSTANCE_FAST,
+            &[ptr, types::I32, types::I64, types::I64],
+            &[types::I32],
+        )?;
+        let object_get_class_fast = decl(
+            symbols::OBJECT_GET_CLASS_FAST,
+            &[ptr, types::I32, types::I64],
+            &[types::I64],
+        )?;
+        let class_is_primitive_fast = decl(
+            symbols::CLASS_IS_PRIMITIVE_FAST,
+            &[ptr, types::I32, types::I64],
+            &[types::I32],
+        )?;
+        let class_is_array_fast = decl(
+            symbols::CLASS_IS_ARRAY_FAST,
+            &[ptr, types::I32, types::I64],
+            &[types::I32],
+        )?;
         let deopt_trap = decl(
             symbols::DEOPT_TRAP,
             &[ptr, types::I32, ptr, ptr, types::I32],
@@ -456,6 +480,10 @@ impl HelperDecls {
             current_thread_slow,
             identity_hash_slow,
             arraycopy_fast,
+            class_is_instance_fast,
+            object_get_class_fast,
+            class_is_primitive_fast,
+            class_is_array_fast,
             deopt_trap,
             frem,
             drem,
@@ -483,6 +511,10 @@ impl HelperDecls {
 
     pub(crate) fn import_call_sync_intrinsic(&self, func: &mut Function) -> codegen::ir::FuncRef {
         self.call_sync_intrinsic.import_into(func)
+    }
+
+    pub(crate) fn import_identity_hash_slow(&self, func: &mut Function) -> codegen::ir::FuncRef {
+        self.identity_hash_slow.import_into(func)
     }
 
     pub(crate) fn import_into(&self, func: &mut Function) -> FastHelpers {
@@ -517,6 +549,10 @@ impl HelperDecls {
             current_thread_slow: self.current_thread_slow.import_into(func),
             identity_hash_slow: self.identity_hash_slow.import_into(func),
             arraycopy_fast: self.arraycopy_fast.import_into(func),
+            class_is_instance_fast: self.class_is_instance_fast.import_into(func),
+            object_get_class_fast: self.object_get_class_fast.import_into(func),
+            class_is_primitive_fast: self.class_is_primitive_fast.import_into(func),
+            class_is_array_fast: self.class_is_array_fast.import_into(func),
             deopt_trap: self.deopt_trap.import_into(func),
             frem: self.frem.import_into(func),
             drem: self.drem.import_into(func),
