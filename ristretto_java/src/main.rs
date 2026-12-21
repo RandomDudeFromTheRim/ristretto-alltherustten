@@ -22,6 +22,19 @@ mod module;
 mod source;
 mod version;
 
+#[cfg(all(
+    feature = "mimalloc",
+    not(miri),
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    any(
+        all(target_os = "windows", target_env = "msvc"),
+        target_os = "macos",
+        all(target_os = "linux", any(target_env = "gnu", target_env = "musl"))
+    )
+))]
+#[global_allocator]
+static GLOBAL_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use argument::Arguments;
 use clap::CommandFactory;
 use ristretto_gc::GarbageCollector;

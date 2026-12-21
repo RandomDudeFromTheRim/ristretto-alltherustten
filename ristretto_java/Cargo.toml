@@ -45,13 +45,17 @@ tokio = { workspace = true, features = ["rt", "signal"] }
 [target.'cfg(target_family = "wasm")'.dependencies]
 tokio = { workspace = true, features = ["rt"] }
 
+[target.'cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), any(all(target_os = "windows", target_env = "msvc"), target_os = "macos", all(target_os = "linux", any(target_env = "gnu", target_env = "musl")))))'.dependencies]
+mimalloc = { workspace = true, optional = true }
+
 [dev-dependencies]
 ristretto_classfile = { path = "../ristretto_classfile" }
 ristretto_classloader = { path = "../ristretto_classloader" }
 tempfile = { workspace = true }
 
 [features]
-default = ["audio", "gui", "tls-rustls-ring"]
+default = ["audio", "gui", "mimalloc", "tls-rustls-ring"]
+mimalloc = ["dep:mimalloc"]
 audio = [
     "ristretto_vm/audio",
 ]
