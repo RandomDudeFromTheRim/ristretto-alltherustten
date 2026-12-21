@@ -275,6 +275,15 @@ fn scaled_jit_threshold(default: u32) -> u32 {
 pub(crate) struct CachedMhPlan {
     pub(crate) mh_type_id: u64,
     pub(crate) plan: Option<Arc<crate::fast_jit::MhPlan>>,
+    /// Lazily compiled native Cranelift trampoline for this plan. Empty until the plan's site has
+    /// crossed the native-compilation hit threshold; `Some(None)` records a failed compile.
+    pub(crate) native_trampoline:
+        Arc<std::sync::OnceLock<Option<Arc<ristretto_jit::fast::FastFunction>>>>,
+    /// Number of fast `MethodHandle.invokeExact` site hits observed for this cached plan.
+    pub(crate) native_hits: Arc<std::sync::atomic::AtomicU32>,
+    /// ABI argument kinds and return kind retained for lazy trampoline compilation.
+    pub(crate) arg_kinds: Box<[ristretto_jit::fast::FastValueKind]>,
+    pub(crate) return_kind: ristretto_jit::fast::FastValueKind,
 }
 
 #[cfg(any(

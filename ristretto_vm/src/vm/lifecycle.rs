@@ -10,6 +10,13 @@ use std::fmt::Debug;
 use std::path::Path;
 use std::sync::Arc;
 
+/// Opt-in shutdown tracing (`RISTRETTO_SHUTDOWN_TRACE=1`) for diagnosing intermittent hangs.
+pub(super) fn shutdown_trace(args: std::fmt::Arguments<'_>) {
+    if std::env::var_os("RISTRETTO_SHUTDOWN_TRACE").is_some() {
+        eprintln!("[shutdown-trace] {args}");
+    }
+}
+
 impl VM {
     /// Load a class (e.g. "java.lang.Object").
     ///
@@ -324,6 +331,9 @@ impl VM {
 
         // Poll until all spawned non-daemon threads have completed (or the VM halts).
         // Skip the primordial thread (id=1), the calling thread (`exclude_thread_id`), and daemons.
+        shutdown_trace(format_args!(
+            "wait_for_non_daemon_threads enter (exclude={exclude_thread_id})"
+        ));
         loop {
             if self.exit_code().is_some() {
                 break;
@@ -366,7 +376,9 @@ impl VM {
 
             match next {
                 NextNonDaemon::Watch(id, mut completed) => {
+                    shutdown_trace(format_args!("watching non-daemon thread id={id}"));
                     let _ = completed.wait_for(|&done| done).await;
+                    shutdown_trace(format_args!("non-daemon thread id={id} completion woke wait"));
                     if self.exit_code().is_some() {
                         break;
                     }
@@ -381,18 +393,27 @@ impl VM {
                     }
                 }
                 NextNonDaemon::Join(_id, join_handle) => {
+                    shutdown_trace(format_args!("joining non-daemon thread id={_id}"));
                     let _ = join_handle.await;
+                    shutdown_trace(format_args!("join completed for thread id={_id}"));
                 }
                 NextNonDaemon::Pending => {
+                    shutdown_trace(format_args!(
+                        "pending non-daemon thread handle; polling again"
+                    ));
                     tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                 }
-                NextNonDaemon::Done => break,
+                NextNonDaemon::Done => {
+                    shutdown_trace(format_args!("no non-daemon threads remain"));
+                    break;
+                }
             }
         }
 
         // JVMS §5.7: On normal termination (last non-daemon thread exited without halt),
         // run registered shutdown hooks via java.lang.Shutdown.shutdown().
         if self.exit_code().is_none() {
+            shutdown_trace(format_args!("running Java shutdown hooks"));
             let class_loader = self.class_loader.read().await.clone();
             if class_loader
                 .find_loaded(ristretto_classfile::JavaStr::try_from_str(
@@ -411,6 +432,7 @@ impl VM {
                 }
             }
         }
+        shutdown_trace(format_args!("about to abort remaining threads"));
 
         // Emit JVMTI/JDWP VM_DEATH before aborting remaining daemon threads.
         self.jvmti.fire_vm_death_once();
@@ -421,12 +443,16 @@ impl VM {
         // Abort all remaining threads (daemon threads, or any threads left after halt)
         self.abort_remaining_threads(self.exit_code().is_none())
             .await;
+        shutdown_trace(format_args!("wait_for_non_daemon_threads complete"));
 
         Ok(())
     }
 
     #[cfg(not(target_family = "wasm"))]
     async fn abort_remaining_threads(&self, daemons_only: bool) {
+        shutdown_trace(format_args!(
+            "abort_remaining_threads enter (daemons_only={daemons_only})"
+        ));
         if let Ok(exit_state) = ristretto_types::VmExitState::for_vm(self) {
             exit_state.begin_shutdown();
         }
@@ -442,9 +468,14 @@ impl VM {
                 }
             }
         }
+        let remaining_count = remaining_handles.len();
+        shutdown_trace(format_args!(
+            "aborting and joining {remaining_count} remaining thread tasks"
+        ));
         for join_handle in remaining_handles {
             let _ = join_handle.await;
         }
+        shutdown_trace(format_args!("abort_remaining_threads complete"));
     }
 
     /// Initiates JVM shutdown (e.g. in response to `SIGINT` or `SIGTERM`), invoking registered

@@ -22,6 +22,7 @@ static SAMPLE_FRAMES: OnceLock<DashMap<String, AtomicU64>> = OnceLock::new();
 static SAMPLE_TOTAL: AtomicU64 = AtomicU64::new(0);
 static SYNC_INTRINSIC_COUNTER: AtomicU64 = AtomicU64::new(0);
 static SYNC_INTRINSIC_SAMPLES: OnceLock<DashMap<String, AtomicU64>> = OnceLock::new();
+static MH_PLAN_EVENTS: OnceLock<DashMap<String, AtomicU64>> = OnceLock::new();
 
 #[inline]
 pub(crate) fn is_enabled() -> bool {
@@ -109,6 +110,23 @@ pub(crate) fn record_sync_intrinsic_sample(name: &str) {
     }
 }
 
+/// Records a MethodHandle-plan cache outcome when the opt-in profiler is enabled.
+/// Example keys: `mh_plan_build_ok:<handle-class>`, `mh_plan_reject:unsupported:<handle-class>`,
+/// `mh_native_compile_ok`, `mh_native_compile_fail`, `mh_site_native_exec`, `mh_site_rust_exec`.
+pub(crate) fn record_mh_plan_event(event: &str) {
+    if !is_enabled() {
+        return;
+    }
+    let map = MH_PLAN_EVENTS.get_or_init(DashMap::new);
+    if let Some(entry) = map.get(event) {
+        entry.fetch_add(1, Ordering::Relaxed);
+    } else if map.len() < 4096 {
+        map.entry(event.to_owned())
+            .or_insert_with(|| AtomicU64::new(0))
+            .fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 pub(crate) fn record_thread_sample(frame_key: &str) {
     SAMPLE_TOTAL.fetch_add(1, Ordering::Relaxed);
     let map = SAMPLE_FRAMES.get_or_init(DashMap::new);
@@ -143,6 +161,18 @@ pub(crate) fn format_counters_report() -> String {
         DEOPT_BANNED_TOTAL.load(Ordering::Relaxed),
         CAN_COMPILE_REJECTS.load(Ordering::Relaxed),
     );
+
+    if let Some(map) = MH_PLAN_EVENTS.get() {
+        let mut rows: Vec<(String, u64)> = map
+            .iter()
+            .map(|entry| (entry.key().clone(), entry.value().load(Ordering::Relaxed)))
+            .collect();
+        rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let _ = writeln!(out, "\n--- MethodHandle Plan Cache Events ---");
+        for (event, count) in rows.into_iter().take(30) {
+            let _ = writeln!(out, "  {count:<10} {event}");
+        }
+    }
 
     if let Some(map) = FFI_STATS.get() {
         let mut rows: Vec<(&'static str, u64, u64)> = map

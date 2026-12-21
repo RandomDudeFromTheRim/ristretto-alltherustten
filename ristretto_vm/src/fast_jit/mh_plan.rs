@@ -2505,7 +2505,17 @@ pub(super) async fn try_build_mh_plan(
     caller_unloadable: bool,
     allow_unloadable_classes: bool,
 ) -> crate::Result<Option<Arc<MhPlan>>> {
+    let profile_class = crate::perf_profile::is_enabled().then(|| {
+        target_mh
+            .as_object_ref()
+            .ok()
+            .map(|object| object.class().name().to_string())
+            .unwrap_or_else(|| "unknown".to_owned())
+    });
     if param_types.len() > MAX_PLAN_REGS {
+        if let Some(class) = profile_class.as_deref() {
+            crate::perf_profile::record_mh_plan_event(&format!("mh_plan_reject:max_params:{class}"));
+        }
         return Ok(None);
     }
     let mut initial_args = Vec::with_capacity(param_types.len());
@@ -2530,6 +2540,11 @@ pub(super) async fn try_build_mh_plan(
         .lower_method_handle(target_mh, &initial_args, 0, false)
         .await?
     else {
+        if let Some(class) = profile_class.as_deref() {
+            crate::perf_profile::record_mh_plan_event(&format!(
+                "mh_plan_reject:unsupported_handle:{class}"
+            ));
+        }
         return Ok(None);
     };
 
@@ -2537,6 +2552,11 @@ pub(super) async fn try_build_mh_plan(
         None
     } else {
         let Some(reg) = builder.materialize_val(&result_val, return_kind) else {
+            if let Some(class) = profile_class.as_deref() {
+                crate::perf_profile::record_mh_plan_event(&format!(
+                    "mh_plan_reject:result_materialize:{class}"
+                ));
+            }
             return Ok(None);
         };
         Some(reg)
@@ -2546,6 +2566,9 @@ pub(super) async fn try_build_mh_plan(
         .ops
         .iter()
         .any(|op| matches!(op, MhOp::CallFast { .. } | MhOp::AllocAndInit { .. }));
+    if let Some(class) = profile_class.as_deref() {
+        crate::perf_profile::record_mh_plan_event(&format!("mh_plan_build_ok:{class}"));
+    }
     Ok(Some(Arc::new(MhPlan {
         param_count: param_types.len(),
         num_regs: builder.next_reg,
@@ -2555,7 +2578,35 @@ pub(super) async fn try_build_mh_plan(
         ret_narrow: ReturnNarrow::from_return_type(ret_type),
         _retained_objects: builder.retained_objects.into_boxed_slice(),
         _retained_classes: builder.retained_classes.into_boxed_slice(),
-    })))
+})))
+}
+
+/// Compiles a native trampoline for an already-built [`MhPlan`]. The same helper is used by the
+/// `invokedynamic` cache and by cached `MethodHandle.invokeExact` call sites so both enforce the
+/// same argument/return ABI checks. Returns `None` if Cranelift compilation or ABI validation fails,
+/// leaving the caller free to use the interpreter executor fallback.
+pub(super) fn compile_mh_plan_for_types(
+    vm: &Arc<VM>,
+    thread: &Arc<Thread>,
+    plan: &Arc<MhPlan>,
+    param_types: &[FieldType],
+    ret_type: Option<&FieldType>,
+) -> Option<Arc<FastFunction>> {
+    let compiler = vm.compiler()?;
+    let arg_kinds = param_types.iter().map(field_type_to_fast_kind).collect();
+    let return_kind = ret_type.map_or(FastValueKind::Void, field_type_to_fast_kind);
+    let trampoline = compiler.compile_mh_plan_trampoline(
+        thread,
+        arg_kinds,
+        return_kind,
+        Arc::clone(plan),
+    )?;
+    if trampoline.arg_kinds().len() != param_types.len()
+        || trampoline.return_kind() != return_kind
+    {
+        return None;
+    }
+    Some(trampoline)
 }
 
 /// Attempts to compile a frozen `ConstantCallSite`'s `MethodHandle` DAG into a synchronous
@@ -2576,18 +2627,12 @@ pub(super) async fn try_compile_mh_plan_fast(
     if param_types.len() > MAX_PLAN_REGS {
         return Ok(None);
     }
-    let Some(compiler) = vm.compiler() else {
-        return Ok(None);
-    };
-
-    let mut arg_kinds = Vec::with_capacity(param_types.len());
     let mut initial_args = Vec::with_capacity(param_types.len());
     for (i, ft) in param_types.iter().enumerate() {
         let Ok(reg) = u8::try_from(i) else {
             return Ok(None);
         };
         let kind = field_type_to_fast_kind(ft);
-        arg_kinds.push(kind);
         initial_args.push(PlanVal::Reg { reg, kind });
     }
     let return_kind = ret_type.map_or(FastValueKind::Void, field_type_to_fast_kind);
@@ -2631,18 +2676,9 @@ pub(super) async fn try_compile_mh_plan_fast(
         _retained_classes: builder.retained_classes.into_boxed_slice(),
     });
 
-    let Some(trampoline) =
-        compiler.compile_mh_plan_trampoline(thread, arg_kinds, return_kind, plan)
-    else {
+    let Some(trampoline) = compile_mh_plan_for_types(vm, thread, &plan, param_types, ret_type) else {
         return Ok(None);
     };
-
-    // Sanity-check ABI shape before publishing into `IndyIc::DIRECT_STATIC_FAST`.
-    if trampoline.arg_kinds().len() != param_types.len() || trampoline.return_kind() != return_kind
-    {
-        return Ok(None);
-    }
-
     Ok(Some(trampoline))
 }
 

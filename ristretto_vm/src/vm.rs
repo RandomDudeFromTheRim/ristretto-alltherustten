@@ -160,9 +160,11 @@ pub struct VM {
 
 impl Drop for VM {
     fn drop(&mut self) {
+        lifecycle::shutdown_trace(format_args!("VM::drop enter"));
         if let Some(compiler) = &self.compiler {
             compiler.shutdown();
         }
+        lifecycle::shutdown_trace(format_args!("VM::drop compiler shutdown complete"));
         self.jvmti.shutdown();
         if let Some(hooks) = ristretto_types::JvmtiHookRegistry::try_for_vm(self) {
             hooks.set_notifier(None);
@@ -177,6 +179,7 @@ impl Drop for VM {
         }
         #[cfg(not(target_family = "wasm"))]
         self.jni.shutdown();
+        lifecycle::shutdown_trace(format_args!("VM::drop JNI shutdown complete"));
         // Wake threads parked inside synchronous Fast-JIT slow paths before aborting tasks.
         if let Ok(exit_state) = ristretto_types::VmExitState::for_vm(self) {
             exit_state.begin_shutdown();
@@ -192,6 +195,7 @@ impl Drop for VM {
                 handle.abort();
             }
         }
+        lifecycle::shutdown_trace(format_args!("VM::drop thread handles aborted"));
 
         self.local_scheduler.close();
         crate::thread::clear_continuations(self);
@@ -214,6 +218,7 @@ impl Drop for VM {
         if let Err(error) = self.garbage_collector.stop() {
             warn!("Failed to stop garbage collector: {error}");
         }
+        lifecycle::shutdown_trace(format_args!("VM::drop GC stop complete"));
     }
 }
 

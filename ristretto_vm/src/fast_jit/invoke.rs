@@ -1,7 +1,8 @@
 use super::exceptions::record_error;
 use super::{
     arc_method_from_ptr, arc_owner_from_ptr, ctx_and_vm, decode_field_bits, encode_opt_value,
-    guard_ffi, refresh_vector_type_ids, run_async_gc_safe_coop_then, with_fast_jit_stack,
+    field_type_to_fast_kind, guard_ffi, refresh_vector_type_ids, run_async_gc_safe_coop_then,
+    with_fast_jit_stack,
 };
 use crate::Error::InternalError;
 use crate::instruction::method_resolver::resolve_method_ref_for_class_file;
@@ -21,6 +22,25 @@ use ristretto_jit::fast::{
 };
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// Minimum fast-site hits before lazily compiling a native `MethodHandle.invokeExact` MhPlan
+/// trampoline. Most plans are executed only a handful of times; compiling all of them increased
+/// startup time. The environment overrides exist for A/B tuning.
+fn mh_native_min_hits() -> u32 {
+    static MIN_HITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *MIN_HITS.get_or_init(|| {
+        std::env::var("RISTRETTO_MH_NATIVE_MIN_HITS")
+            .ok()
+            .and_then(|value| value.parse::<u32>().ok())
+            .filter(|value| *value > 0)
+            .unwrap_or(64)
+    })
+}
+
+fn mh_native_disabled() -> bool {
+    static DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *DISABLED.get_or_init(|| std::env::var_os("RISTRETTO_DISABLE_MH_NATIVE").is_some())
+}
 
 #[expect(
     clippy::too_many_lines,
@@ -203,11 +223,75 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                             };
                             if let Some(cached) = compiler.lookup_mh_plan(mh_id)
                                 && (!site.is_exact || cached.mh_type_id == site.site_mt_id)
-                                && let Some(plan) = cached.plan
+                                && let Some(plan) = cached.plan.as_ref()
                                 && raw_args_slice.len() == plan.param_count() + 1
                             {
                                 if crate::perf_profile::is_enabled() {
                                     crate::perf_profile::record_invoke_mega_hit();
+                                }
+                                let native_slot = cached.native_trampoline.as_ref();
+                                let mut native_opt = native_slot
+                                    .get()
+                                    .and_then(|entry| entry.clone());
+                                if native_slot.get().is_none() {
+                                    let hits = cached
+                                        .native_hits
+                                        .fetch_add(1, Ordering::Relaxed)
+                                        .saturating_add(1);
+                                    if hits >= mh_native_min_hits() {
+                                        let compiled = if mh_native_disabled() {
+                                            None
+                                        } else {
+                                            let compiled = compiler.compile_mh_plan_trampoline(
+                                                vm_ctx.thread.as_ref(),
+                                                cached.arg_kinds.to_vec(),
+                                                cached.return_kind,
+                                                Arc::clone(plan),
+                                            );
+                                            if crate::perf_profile::is_enabled() {
+                                                crate::perf_profile::record_mh_plan_event(
+                                                    if compiled.is_some() {
+                                                        "mh_native_compile_ok"
+                                                    } else {
+                                                        "mh_native_compile_fail"
+                                                    },
+                                                );
+                                            }
+                                            compiled
+                                        };
+                                        let _ = native_slot.set(compiled);
+                                        native_opt = native_slot
+                                            .get()
+                                            .and_then(|entry| entry.clone());
+                                    }
+                                }
+                                if let Some(native) = native_opt.as_ref() {
+                                    if crate::perf_profile::is_enabled() {
+                                        crate::perf_profile::record_mh_plan_event(
+                                            "mh_site_native_exec",
+                                        );
+                                    }
+                                    let ret = with_fast_jit_stack(|| {
+                                        // SAFETY: `native` is retained by the cached plan for this
+                                        // call; the caller's ShadowFrame roots every argument and the
+                                        // native trampoline has no MethodHandle receiver parameter.
+                                        unsafe {
+                                            FastFunction::call_raw_addr(
+                                                native.entry_point_addr(),
+                                                jit_ctx,
+                                                &raw_args_slice[1..],
+                                            )
+                                        }
+                                    });
+                                    if jit_ctx.pending_exception != 0 {
+                                        return 0;
+                                    }
+                                    return ret as i64;
+                                }
+                                if crate::perf_profile::is_enabled() {
+                                    crate::perf_profile::record_mh_plan_event(
+                                        "mh_site_rust_exec",
+                                    );
                                 }
                                 return super::mh_plan::execute_mh_plan(
                                     jit_ctx,
@@ -663,9 +747,25 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                                 } else {
                                     None
                                 };
+                                let arg_kinds = param_types_for_mh
+                                    .iter()
+                                    .map(field_type_to_fast_kind)
+                                    .collect::<Vec<_>>()
+                                    .into_boxed_slice();
+                                let return_kind = ret_type.as_ref().map_or(
+                                    ristretto_jit::fast::FastValueKind::Void,
+                                    field_type_to_fast_kind,
+                                );
                                 compiler.insert_mh_plan(
                                     mh_id,
-                                    crate::jit::CachedMhPlan { mh_type_id, plan },
+                                    crate::jit::CachedMhPlan {
+                                        mh_type_id,
+                                        plan,
+                                        native_trampoline: Arc::new(std::sync::OnceLock::new()),
+                                        native_hits: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+                                        arg_kinds,
+                                        return_kind,
+                                    },
                                 );
                             }
                             Some((is_exact, site_mt_id))
