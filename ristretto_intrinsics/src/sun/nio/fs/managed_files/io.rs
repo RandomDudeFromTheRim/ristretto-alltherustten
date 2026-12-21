@@ -46,6 +46,33 @@ pub(crate) async fn read<V: VM + ?Sized>(
     }
 }
 
+/// Attempts a synchronous read from a managed regular-file descriptor without waiting for its
+/// async locks. Returns `None` when the descriptor is not managed, its table is busy or reserving
+/// handles, or another I/O operation currently owns the descriptor; callers must then use the
+/// normal async path (which also handles standard streams and sockets).
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn try_read_sync<V: VM + ?Sized>(
+    vm: &V,
+    fd: i64,
+    buf: &mut [u8],
+) -> Option<std::io::Result<usize>> {
+    let file_handle = vm.file_handles().try_get_mut_sync(&fd)?;
+    let file_handle = &*file_handle;
+    #[cfg(unix)]
+    {
+        Some(positioned_file(&file_handle.file, |file| {
+            let mut reader = file;
+            reader.read(buf)
+        }))
+    }
+    #[cfg(windows)]
+    {
+        Some(positioned_file(&file_handle.file, |file| {
+            Read::read(file, buf)
+        }))
+    }
+}
+
 pub(crate) async fn write<V: VM + ?Sized>(vm: &V, fd: i64, buf: &[u8]) -> std::io::Result<usize> {
     #[cfg_attr(
         all(target_family = "wasm", not(target_os = "wasi")),
@@ -785,6 +812,40 @@ pub(crate) async fn read_at<V: VM + ?Sized>(
             std::io::ErrorKind::Unsupported,
             "file I/O not supported on this platform",
         ))
+    }
+}
+
+/// Attempts a synchronous positional read from a managed regular-file descriptor without waiting
+/// for the async descriptor/table locks. Returns `None` when the fast path is unavailable so the
+/// caller can run the existing async fallback, including stdio and non-file descriptors.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn try_read_at_sync<V: VM + ?Sized>(
+    vm: &V,
+    fd: i64,
+    buf: &mut [u8],
+    offset: u64,
+) -> Option<std::io::Result<usize>> {
+    let file_handle = vm.file_handles().try_get_mut_sync(&fd)?;
+    let file_handle = &*file_handle;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        Some(positioned_file(&file_handle.file, |file| {
+            file.read_at(buf, offset)
+        }))
+    }
+    #[cfg(windows)]
+    {
+        use std::io::{Seek, SeekFrom};
+        use std::os::windows::fs::FileExt;
+        Some(positioned_file(&file_handle.file, |file| {
+            let saved_pos = file.stream_position()?;
+            let result = file.seek_read(buf, offset);
+            let restore = file.seek(SeekFrom::Start(saved_pos));
+            let n = result?;
+            restore?;
+            Ok(n)
+        }))
     }
 }
 

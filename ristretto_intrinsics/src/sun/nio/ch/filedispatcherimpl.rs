@@ -471,9 +471,66 @@ pub async fn pread_0<T: Thread + 'static>(
 }
 
 #[cfg(target_os = "windows")]
+#[expect(
+    clippy::too_many_lines,
+    reason = "borrowed fast path mirrors pread0 validation, buffer sizing, native copy, and EOF semantics"
+)]
+pub(crate) fn pread_0_windows_fast<T: Thread + 'static>(
+    thread: &Arc<T>,
+    args: &[ristretto_classloader::BorrowedValue<'_>],
+) -> Result<Option<ristretto_classloader::BorrowedReturn>> {
+    let [
+        ristretto_classloader::BorrowedValue::Object(Some(fd_object)),
+        ristretto_classloader::BorrowedValue::Long(address),
+        ristretto_classloader::BorrowedValue::Int(count),
+        ristretto_classloader::BorrowedValue::Long(position),
+    ] = *args
+    else {
+        return Ok(None);
+    };
+    // On Java 11+ Windows FileDescriptor stores the native handle in this long field. Missing
+    // fields, negative arguments, standard streams, and contended descriptors use the async path
+    // so all exception and blocking behavior remains unchanged.
+    let Some(fd) = fd_object.read_i64_field("handle") else {
+        return Ok(None);
+    };
+    if position < 0 {
+        return Ok(None);
+    }
+    let Ok(count) = usize::try_from(count) else {
+        return Ok(None);
+    };
+    let offset = u64::try_from(position)?;
+    let vm = thread.vm()?;
+    let mut stack_buf = [0u8; 8192];
+    let mut heap_buf;
+    let buf: &mut [u8] = if let Some(slice) = stack_buf.get_mut(..count) {
+        slice
+    } else {
+        heap_buf = vec![0u8; count];
+        &mut heap_buf
+    };
+    let Some(read_result) = managed_files::try_read_at_sync(&*vm, fd, buf, offset) else {
+        return Ok(None);
+    };
+    let n = read_result.map_err(|error| JavaError::IoException(format!("pread0: {error}")))?;
+    if n > 0 {
+        let bytes = bounds::range_to(buf, ..n, "pread0")?;
+        vm.native_memory().write_bytes(address, bytes);
+    }
+    let result = if n == 0 && count > 0 {
+        -1
+    } else {
+        i32::try_from(n)?
+    };
+    Ok(Some(ristretto_classloader::BorrowedReturn::Int(result)))
+}
+
+#[cfg(target_os = "windows")]
 #[intrinsic_method(
     "sun/nio/ch/FileDispatcherImpl.pread0(Ljava/io/FileDescriptor;JIJ)I",
-    GreaterThanOrEqual(JAVA_21)
+    GreaterThanOrEqual(JAVA_21),
+    fast_sync = pread_0_windows_fast
 )]
 pub async fn pread_0_windows<T: Thread + 'static>(
     thread: Arc<T>,
@@ -583,9 +640,64 @@ pub async fn read_0<T: Thread + 'static>(
 }
 
 #[cfg(target_os = "windows")]
+#[expect(
+    clippy::too_many_lines,
+    reason = "borrowed fast path mirrors read0 buffer sizing, native copy, EOF, and IOStatus mapping"
+)]
+pub(crate) fn read_0_windows_fast<T: Thread + 'static>(
+    thread: &Arc<T>,
+    args: &[ristretto_classloader::BorrowedValue<'_>],
+) -> Result<Option<ristretto_classloader::BorrowedReturn>> {
+    let [
+        ristretto_classloader::BorrowedValue::Object(Some(fd_object)),
+        ristretto_classloader::BorrowedValue::Long(address),
+        ristretto_classloader::BorrowedValue::Int(count),
+    ] = *args
+    else {
+        return Ok(None);
+    };
+    let Some(fd) = fd_object.read_i64_field("handle") else {
+        return Ok(None);
+    };
+    let Ok(count) = usize::try_from(count) else {
+        return Ok(None);
+    };
+    let vm = thread.vm()?;
+    let mut stack_buf = [0u8; 8192];
+    let mut heap_buf;
+    let buf: &mut [u8] = if let Some(slice) = stack_buf.get_mut(..count) {
+        slice
+    } else {
+        heap_buf = vec![0u8; count];
+        &mut heap_buf
+    };
+    let Some(read_result) = managed_files::try_read_sync(&*vm, fd, buf) else {
+        return Ok(None);
+    };
+    let n = match read_result {
+        Ok(n) => n,
+        Err(error) => {
+            let status = i32::try_from(io_status("FileDispatcherImpl.read0", &error)?)?;
+            return Ok(Some(ristretto_classloader::BorrowedReturn::Int(status)));
+        }
+    };
+    if n > 0 {
+        let bytes = bounds::range_to(buf, ..n, "read0")?;
+        vm.native_memory().write_bytes(address, bytes);
+    }
+    let result = if n == 0 && count > 0 {
+        -1
+    } else {
+        i32::try_from(n)?
+    };
+    Ok(Some(ristretto_classloader::BorrowedReturn::Int(result)))
+}
+
+#[cfg(target_os = "windows")]
 #[intrinsic_method(
     "sun/nio/ch/FileDispatcherImpl.read0(Ljava/io/FileDescriptor;JI)I",
-    GreaterThanOrEqual(JAVA_21)
+    GreaterThanOrEqual(JAVA_21),
+    fast_sync = read_0_windows_fast
 )]
 pub async fn read_0_windows<T: Thread + 'static>(
     thread: Arc<T>,
@@ -1560,6 +1672,86 @@ mod tests {
         let (_vm, thread) = crate::test::java17_thread().await.expect("thread");
         let result = pread_0(thread, Parameters::default()).await;
         assert!(result.is_err());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[tokio::test]
+    async fn windows_fast_file_reads_match_positional_and_cursor_semantics() -> Result<()> {
+        use ristretto_classloader::{BorrowedReturn, BorrowedValue, Object, Reference};
+        use ristretto_types::handles::{FileHandle, FileModeFlags};
+
+        let (vm, thread) = crate::test::java21_thread().await?;
+        let temp = tempfile::NamedTempFile::new()?;
+        std::fs::write(temp.path(), b"0123456789abcdef")?;
+        let file = tokio::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(temp.path())
+            .await?;
+        let fd = i64::from(vm.next_nio_fd());
+        vm.file_handles()
+            .insert(fd, FileHandle::from((file, FileModeFlags::READ_WRITE)))
+            .await?;
+
+        let class = thread.class("java/io/FileDescriptor").await?;
+        let mut object = Object::new(class)?;
+        object.set_value("handle", Value::Long(fd))?;
+        let fd_value = Value::new_object(vm.garbage_collector(), Reference::Object(object));
+        let addr = vm.native_memory().allocate(16).expect("native buffer");
+
+        // Positional read must copy from the requested offset without advancing the cursor.
+        let pread_args = [
+            fd_value.clone(),
+            Value::Long(addr),
+            Value::Int(8),
+            Value::Long(2),
+        ];
+        let pread_borrowed: Vec<BorrowedValue<'_>> =
+            pread_args.iter().map(BorrowedValue::from_value).collect();
+        let pread_result = pread_0_windows_fast(&thread, &pread_borrowed)?;
+        assert!(
+            matches!(pread_result, Some(BorrowedReturn::Int(8))),
+            "unexpected positional-read result: {pread_result:?}; sync lock available: {}; handle readable: {}",
+            vm.file_handles().try_get_mut_sync(&fd).is_some(),
+            pread_borrowed[0]
+                .as_object()
+                .flatten()
+                .and_then(|object| object.read_i64_field("handle"))
+                .is_some()
+        );
+        assert_eq!(vm.native_memory().read_bytes(addr, 8), b"23456789");
+
+        // A sequential read still starts at zero because the positional read restored the cursor.
+        let read_args = [fd_value.clone(), Value::Long(addr), Value::Int(4)];
+        let read_borrowed: Vec<BorrowedValue<'_>> =
+            read_args.iter().map(BorrowedValue::from_value).collect();
+        let read_result = read_0_windows_fast(&thread, &read_borrowed)?;
+        assert!(matches!(read_result, Some(BorrowedReturn::Int(4))));
+        assert_eq!(vm.native_memory().read_bytes(addr, 4), b"0123");
+
+        // Both helpers preserve the negative-one EOF convention for non-empty requests.
+        let eof_args = [
+            fd_value.clone(),
+            Value::Long(addr),
+            Value::Int(4),
+            Value::Long(100),
+        ];
+        let eof_borrowed: Vec<BorrowedValue<'_>> =
+            eof_args.iter().map(BorrowedValue::from_value).collect();
+        let eof_result = pread_0_windows_fast(&thread, &eof_borrowed)?;
+        assert!(matches!(eof_result, Some(BorrowedReturn::Int(-1))));
+
+        // An in-flight operation on the same descriptor forces the existing async fallback.
+        let held = vm.file_handles().get_mut(&fd).await.expect("file guard");
+        let contended = pread_0_windows_fast(&thread, &pread_borrowed)?;
+        assert!(contended.is_none());
+        drop(held);
+
+        // Unknown descriptors (including standard streams) also use the async fallback.
+        vm.file_handles().remove(&fd).await;
+        let unavailable = read_0_windows_fast(&thread, &read_borrowed)?;
+        assert!(unavailable.is_none());
+        Ok(())
     }
 
     #[tokio::test]

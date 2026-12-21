@@ -13,6 +13,8 @@ pub(crate) use io::{
     sync_all, sync_data, sync_data_handle, write, write_all, write_at, write_at_handle,
     write_entry, writev,
 };
+#[cfg(not(target_family = "wasm"))]
+pub(crate) use io::{try_read_at_sync, try_read_sync};
 #[cfg(target_os = "windows")]
 pub(crate) use io::{read_at_file, write_at_file};
 #[cfg(target_os = "windows")]

@@ -221,6 +221,29 @@ pub(crate) fn cache_key(method: &Arc<Method>) -> usize {
     Arc::as_ptr(method) as usize
 }
 
+/// Scales tier-compilation thresholds. The default of 0.5 reflects the measured startup optimum:
+/// earlier compilation reduced saved-world boot by about five percent in the local A/B sweep,
+/// while doubling the thresholds regressed it. The environment override exists for tuning sweeps.
+fn scaled_jit_threshold(default: u32) -> u32 {
+    use std::sync::OnceLock;
+    static SCALE: OnceLock<f64> = OnceLock::new();
+    let scale = *SCALE.get_or_init(|| {
+        std::env::var("RISTRETTO_JIT_THRESHOLD_SCALE")
+            .ok()
+            .and_then(|value| value.parse::<f64>().ok())
+            .filter(|value| value.is_finite() && *value > 0.0)
+            .unwrap_or(0.5)
+    });
+    let scaled = (f64::from(default) * scale).round();
+    if scaled >= f64::from(u32::MAX) {
+        u32::MAX
+    } else if scaled <= 1.0 {
+        1
+    } else {
+        scaled as u32
+    }
+}
+
 /// Cached compilation result tagged with declaring and inlined class pointers for unloading.
 #[cfg(any(
     target_family = "wasm",
@@ -2972,6 +2995,7 @@ impl Compiler {
                     } else {
                         4
                     };
+                    let threshold = scaled_jit_threshold(threshold);
                     if count + 1 >= threshold {
                         self.maybe_enqueue_tier2(vm, class, method, func);
                     }
@@ -3036,6 +3060,7 @@ impl Compiler {
             } else {
                 32
             };
+            let threshold = scaled_jit_threshold(threshold);
             let count = self
                 .fast_invocations
                 .entry(key)

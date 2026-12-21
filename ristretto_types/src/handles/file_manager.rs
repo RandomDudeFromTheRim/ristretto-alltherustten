@@ -82,6 +82,21 @@ impl FileHandleManager {
         OwnedRwLockWriteGuard::try_map(entry.write_owned().await, Option::as_mut).ok()
     }
 
+    /// Synchronous non-blocking variant of [`Self::get_mut`] for the JIT's borrowed fast paths.
+    /// Returns `None` on descriptor-table contention, an active reservation, an in-flight I/O
+    /// operation, or an unregistered descriptor so callers fall back to the async path.
+    #[must_use]
+    pub fn try_get_mut_sync(
+        &self,
+        fd: &i64,
+    ) -> Option<OwnedRwLockMappedWriteGuard<Option<FileHandle>, FileHandle>> {
+        let entry = {
+            let table = self.handles.try_read_sync()?;
+            table.get(fd)?.clone()
+        };
+        OwnedRwLockWriteGuard::try_map(entry.try_write_owned().ok()?, Option::as_mut).ok()
+    }
+
     /// Unregisters a file and waits for its active operations to finish. A
     /// lookup racing with removal sees None if it acquires the lock after close.
     pub async fn remove(&self, fd: &i64) -> Option<FileHandle> {
