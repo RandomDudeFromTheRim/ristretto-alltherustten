@@ -1500,6 +1500,11 @@ pub struct FastIcTable {
     /// Synchronous dispatch cache for polymorphic `VarHandle` sites mapping `ic_addr -> entry`.
     /// Cleared on [`Self::reset_calls`] under `call_epoch` fencing.
     varhandles: RwLock<AHashMap<usize, VarHandleFastEntry>>,
+    /// Fast lock-free flag indicating whether `mh_sites` contains any entries.
+    has_mh_sites: std::sync::atomic::AtomicBool,
+    /// Cached `MethodHandle.{invokeExact, invokeBasic}` call-site metadata mapping
+    /// `ic_addr -> (is_invoke_exact, site_method_type_object_id)` for zero-async `MhPlan` dispatch.
+    mh_sites: RwLock<AHashMap<usize, (bool, u64)>>,
     owners: Mutex<Vec<Arc<dyn Any + Send + Sync>>>,
 }
 
@@ -1612,6 +1617,8 @@ impl FastIcTable {
             megamorphic: RwLock::new(AHashMap::default()),
             has_varhandles: std::sync::atomic::AtomicBool::new(false),
             varhandles: RwLock::new(AHashMap::default()),
+            has_mh_sites: std::sync::atomic::AtomicBool::new(false),
+            mh_sites: RwLock::new(AHashMap::default()),
             owners: Mutex::new(Vec::new()),
         }
     }
@@ -2369,6 +2376,45 @@ impl FastIcTable {
         true
     }
 
+    /// Looks up cached `MethodHandle.{invokeExact, invokeBasic}` call-site metadata
+    /// `(is_invoke_exact, site_method_type_object_id)` for `ic_addr`.
+    #[inline]
+    #[must_use]
+    pub fn lookup_mh_site(&self, ic_addr: usize) -> Option<(bool, u64)> {
+        if !self.has_mh_sites.load(Ordering::Acquire) {
+            return None;
+        }
+        self.mh_sites
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&ic_addr)
+            .copied()
+    }
+
+    /// Caches `MethodHandle.{invokeExact, invokeBasic}` call-site metadata for `ic_addr` under
+    /// `call_epoch` fencing.
+    pub fn insert_mh_site(
+        &self,
+        expected_epoch: u64,
+        ic_addr: usize,
+        is_invoke_exact: bool,
+        site_mt_id: u64,
+    ) -> bool {
+        if self.call_epoch.load(Ordering::Acquire) != expected_epoch {
+            return false;
+        }
+        let mut guard = self
+            .mh_sites
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.call_epoch.load(Ordering::Acquire) != expected_epoch {
+            return false;
+        }
+        guard.insert(ic_addr, (is_invoke_exact, site_mt_id));
+        self.has_mh_sites.store(true, Ordering::Release);
+        true
+    }
+
     /// Returns the pinned address of the per-function CHA validity flag (`1` = valid, `0` = invalidated).
     #[must_use]
     pub fn cha_valid_ptr(&self) -> *const AtomicU32 {
@@ -2396,6 +2442,12 @@ impl FastIcTable {
         }
         if self.has_varhandles.swap(false, Ordering::AcqRel) {
             self.varhandles
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear();
+        }
+        if self.has_mh_sites.swap(false, Ordering::AcqRel) {
+            self.mh_sites
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clear();

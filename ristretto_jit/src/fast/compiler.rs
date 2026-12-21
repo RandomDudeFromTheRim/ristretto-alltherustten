@@ -495,6 +495,14 @@ enum KnownIntrinsic {
     IntNumberOfTrailingZeros,
     LongBitCount,
     IntBitCount,
+    IntRotateLeft,
+    IntRotateRight,
+    LongRotateLeft,
+    LongRotateRight,
+    IntReverseBytes,
+    LongReverseBytes,
+    ShortReverseBytes,
+    CharReverseBytes,
     MathMinInt,
     MathMaxInt,
     MathMinLong,
@@ -504,12 +512,22 @@ enum KnownIntrinsic {
     MathAbsFloat,
     MathAbsDouble,
     MathSqrt,
+    MathFloor,
+    MathCeil,
+    MathRint,
+    MathCopySignDouble,
+    MathCopySignFloat,
     MathSin,
     MathCos,
     MathFmaDouble,
+    MathFmaFloat,
+    MathMultiplyHigh,
+    MathUnsignedMultiplyHigh,
     DoubleToRawLongBits,
+    DoubleToLongBits,
     DoubleLongBitsToDouble,
     FloatToRawIntBits,
+    FloatToIntBits,
     FloatIntBitsToFloat,
     ObjectInit,
 }
@@ -556,16 +574,40 @@ fn classify_intrinsic(
         (CallTarget::Static(_), b"java/lang/Integer", b"bitCount", b"(I)I") => {
             Some(KnownIntrinsic::IntBitCount)
         }
-        (CallTarget::Static(_), b"java/lang/Math", b"min", b"(II)I") => {
+        (CallTarget::Static(_), b"java/lang/Integer", b"rotateLeft", b"(II)I") => {
+            Some(KnownIntrinsic::IntRotateLeft)
+        }
+        (CallTarget::Static(_), b"java/lang/Integer", b"rotateRight", b"(II)I") => {
+            Some(KnownIntrinsic::IntRotateRight)
+        }
+        (CallTarget::Static(_), b"java/lang/Long", b"rotateLeft", b"(JI)J") => {
+            Some(KnownIntrinsic::LongRotateLeft)
+        }
+        (CallTarget::Static(_), b"java/lang/Long", b"rotateRight", b"(JI)J") => {
+            Some(KnownIntrinsic::LongRotateRight)
+        }
+        (CallTarget::Static(_), b"java/lang/Integer", b"reverseBytes", b"(I)I") => {
+            Some(KnownIntrinsic::IntReverseBytes)
+        }
+        (CallTarget::Static(_), b"java/lang/Long", b"reverseBytes", b"(J)J") => {
+            Some(KnownIntrinsic::LongReverseBytes)
+        }
+        (CallTarget::Static(_), b"java/lang/Short", b"reverseBytes", b"(S)S") => {
+            Some(KnownIntrinsic::ShortReverseBytes)
+        }
+        (CallTarget::Static(_), b"java/lang/Character", b"reverseBytes", b"(C)C") => {
+            Some(KnownIntrinsic::CharReverseBytes)
+        }
+        (CallTarget::Static(_), b"java/lang/Math" | b"java/lang/StrictMath", b"min", b"(II)I") => {
             Some(KnownIntrinsic::MathMinInt)
         }
-        (CallTarget::Static(_), b"java/lang/Math", b"max", b"(II)I") => {
+        (CallTarget::Static(_), b"java/lang/Math" | b"java/lang/StrictMath", b"max", b"(II)I") => {
             Some(KnownIntrinsic::MathMaxInt)
         }
-        (CallTarget::Static(_), b"java/lang/Math", b"min", b"(JJ)J") => {
+        (CallTarget::Static(_), b"java/lang/Math" | b"java/lang/StrictMath", b"min", b"(JJ)J") => {
             Some(KnownIntrinsic::MathMinLong)
         }
-        (CallTarget::Static(_), b"java/lang/Math", b"max", b"(JJ)J") => {
+        (CallTarget::Static(_), b"java/lang/Math" | b"java/lang/StrictMath", b"max", b"(JJ)J") => {
             Some(KnownIntrinsic::MathMaxLong)
         }
         (CallTarget::Static(_), b"java/lang/Math" | b"java/lang/StrictMath", b"abs", b"(I)I") => {
@@ -583,23 +625,69 @@ fn classify_intrinsic(
         (CallTarget::Static(_), b"java/lang/Math" | b"java/lang/StrictMath", b"sqrt", b"(D)D") => {
             Some(KnownIntrinsic::MathSqrt)
         }
-        (CallTarget::Static(_), b"java/lang/Math", b"sin", b"(D)D") => {
+        (CallTarget::Static(_), b"java/lang/Math" | b"java/lang/StrictMath", b"floor", b"(D)D") => {
+            Some(KnownIntrinsic::MathFloor)
+        }
+        (CallTarget::Static(_), b"java/lang/Math" | b"java/lang/StrictMath", b"ceil", b"(D)D") => {
+            Some(KnownIntrinsic::MathCeil)
+        }
+        (CallTarget::Static(_), b"java/lang/Math" | b"java/lang/StrictMath", b"rint", b"(D)D") => {
+            Some(KnownIntrinsic::MathRint)
+        }
+        (
+            CallTarget::Static(_),
+            b"java/lang/Math" | b"java/lang/StrictMath",
+            b"copySign",
+            b"(DD)D",
+        ) => Some(KnownIntrinsic::MathCopySignDouble),
+        (
+            CallTarget::Static(_),
+            b"java/lang/Math" | b"java/lang/StrictMath",
+            b"copySign",
+            b"(FF)F",
+        ) => Some(KnownIntrinsic::MathCopySignFloat),
+        (CallTarget::Static(_), b"java/lang/Math" | b"java/lang/StrictMath", b"sin", b"(D)D") => {
             Some(KnownIntrinsic::MathSin)
         }
-        (CallTarget::Static(_), b"java/lang/Math", b"cos", b"(D)D") => {
+        (CallTarget::Static(_), b"java/lang/Math" | b"java/lang/StrictMath", b"cos", b"(D)D") => {
             Some(KnownIntrinsic::MathCos)
         }
-        (CallTarget::Static(_), b"java/lang/Math", b"fma", b"(DDD)D") if has_native_fma => {
+        (CallTarget::Static(_), b"java/lang/Math" | b"java/lang/StrictMath", b"fma", b"(DDD)D")
+            if has_native_fma =>
+        {
             Some(KnownIntrinsic::MathFmaDouble)
         }
+        (CallTarget::Static(_), b"java/lang/Math" | b"java/lang/StrictMath", b"fma", b"(FFF)F")
+            if has_native_fma =>
+        {
+            Some(KnownIntrinsic::MathFmaFloat)
+        }
+        (
+            CallTarget::Static(_),
+            b"java/lang/Math" | b"java/lang/StrictMath",
+            b"multiplyHigh",
+            b"(JJ)J",
+        ) => Some(KnownIntrinsic::MathMultiplyHigh),
+        (
+            CallTarget::Static(_),
+            b"java/lang/Math" | b"java/lang/StrictMath",
+            b"unsignedMultiplyHigh",
+            b"(JJ)J",
+        ) => Some(KnownIntrinsic::MathUnsignedMultiplyHigh),
         (CallTarget::Static(_), b"java/lang/Double", b"doubleToRawLongBits", b"(D)J") => {
             Some(KnownIntrinsic::DoubleToRawLongBits)
+        }
+        (CallTarget::Static(_), b"java/lang/Double", b"doubleToLongBits", b"(D)J") => {
+            Some(KnownIntrinsic::DoubleToLongBits)
         }
         (CallTarget::Static(_), b"java/lang/Double", b"longBitsToDouble", b"(J)D") => {
             Some(KnownIntrinsic::DoubleLongBitsToDouble)
         }
         (CallTarget::Static(_), b"java/lang/Float", b"floatToRawIntBits", b"(F)I") => {
             Some(KnownIntrinsic::FloatToRawIntBits)
+        }
+        (CallTarget::Static(_), b"java/lang/Float", b"floatToIntBits", b"(F)I") => {
+            Some(KnownIntrinsic::FloatToIntBits)
         }
         (CallTarget::Static(_), b"java/lang/Float", b"intBitsToFloat", b"(I)F") => {
             Some(KnownIntrinsic::FloatIntBitsToFloat)
@@ -1184,9 +1272,15 @@ impl PrecountState {
                     2
                 }
             } else if is_tier2 {
-                MAX_INLINE_DEPTH
-            } else {
+                if root_has_loop || is_mega_specialized {
+                    MAX_INLINE_DEPTH
+                } else {
+                    4
+                }
+            } else if root_has_loop {
                 3
+            } else {
+                2
             },
             max_total_inline_instructions: if is_mega_specialized {
                 1400
@@ -1197,9 +1291,11 @@ impl PrecountState {
                     40
                 }
             } else if is_tier2 {
-                640
-            } else {
+                if root_has_loop { 640 } else { 240 }
+            } else if root_has_loop {
                 MAX_TOTAL_INLINE_INSTRUCTIONS
+            } else {
+                64
             },
             is_tier2,
             is_wasm32,

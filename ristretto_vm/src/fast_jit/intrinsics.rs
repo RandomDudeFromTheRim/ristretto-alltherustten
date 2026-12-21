@@ -35,6 +35,8 @@ pub(crate) struct SyncIntrinsicDesc {
     /// `Float.*`, `Double.*`) that never allocate, never touch GC/TLAB state, and never call back
     /// into Java, allowing direct invocation without lazy TLAB flush or mark-word reload checks.
     pub(crate) pure_no_gc: bool,
+    /// Optional `class.method` label populated only when `RISTRETTO_PERF_PROFILE_FILE` is set.
+    pub(crate) profile_name: Option<String>,
 }
 
 /// Packs up to 8 raw Fast-JIT arguments into zero-refcount [`BorrowedValue`] cells.
@@ -129,6 +131,9 @@ pub(super) extern "C" fn jit_fast_call_sync_intrinsic(
             let (jit_ctx, vm_ctx) = unsafe { ctx_and_vm(ctx) };
             // SAFETY: `desc_ptr` points to an `Arc<SyncIntrinsicDesc>` pinned by the trampoline's `FastIcTable`.
             let desc = unsafe { &*desc_ptr.cast::<SyncIntrinsicDesc>() };
+            if let Some(ref name) = desc.profile_name {
+                crate::perf_profile::record_sync_intrinsic_sample(name);
+            }
 
             // Inflate active thin locks only for intrinsics that may query or mutate monitor
             // ownership (`Object.notify*`, `Thread.holdsLock`, `Unsafe.monitor*`, etc.); pure

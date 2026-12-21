@@ -20,6 +20,8 @@ static CAN_COMPILE_REJECTS: AtomicU64 = AtomicU64::new(0);
 static HOT_SITES: OnceLock<DashMap<String, (AtomicU64, AtomicU64)>> = OnceLock::new();
 static SAMPLE_FRAMES: OnceLock<DashMap<String, AtomicU64>> = OnceLock::new();
 static SAMPLE_TOTAL: AtomicU64 = AtomicU64::new(0);
+static SYNC_INTRINSIC_COUNTER: AtomicU64 = AtomicU64::new(0);
+static SYNC_INTRINSIC_SAMPLES: OnceLock<DashMap<String, AtomicU64>> = OnceLock::new();
 
 #[inline]
 pub(crate) fn is_enabled() -> bool {
@@ -89,6 +91,22 @@ pub(crate) fn record_deopt(banned: bool) {
 #[inline]
 pub(crate) fn record_can_compile_reject() {
     CAN_COMPILE_REJECTS.fetch_add(1, Ordering::Relaxed);
+}
+
+#[inline]
+pub(crate) fn record_sync_intrinsic_sample(name: &str) {
+    let n = SYNC_INTRINSIC_COUNTER.fetch_add(1, Ordering::Relaxed);
+    if !n.is_multiple_of(256) {
+        return;
+    }
+    let map = SYNC_INTRINSIC_SAMPLES.get_or_init(DashMap::new);
+    if let Some(entry) = map.get(name) {
+        entry.fetch_add(1, Ordering::Relaxed);
+    } else if map.len() < 4096 {
+        map.entry(name.to_owned())
+            .or_insert_with(|| AtomicU64::new(0))
+            .fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 pub(crate) fn record_thread_sample(frame_key: &str) {
@@ -168,6 +186,25 @@ pub(crate) fn format_counters_report() -> String {
         for (site, count, ns) in rows.iter().take(20) {
             let ms = ns / 1_000_000;
             let _ = writeln!(out, "  samples={count:<8} total_ms={ms:<8} {site}");
+        }
+    }
+
+    if let Some(map) = SYNC_INTRINSIC_SAMPLES.get() {
+        let mut rows: Vec<(String, u64)> = map
+            .iter()
+            .map(|e| (e.key().clone(), e.value().load(Ordering::Relaxed)))
+            .collect();
+        rows.sort_by(|a, b| b.1.cmp(&a.1));
+        let _ = writeln!(
+            out,
+            "\n--- Top 15 Sync Intrinsics (1/256 sampled, est_calls = samples * 256) ---"
+        );
+        for (name, count) in rows.into_iter().take(15) {
+            let _ = writeln!(
+                out,
+                "  samples={count:<8} est_calls={:<11} {name}",
+                count * 256
+            );
         }
     }
 

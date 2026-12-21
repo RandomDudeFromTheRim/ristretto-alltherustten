@@ -2558,8 +2558,9 @@ pub(crate) fn build_fast_ir(
     )?;
 
     // Pass 2: intraprocedural escape analysis (Lock Elision + Scalar Replacement) over the planned
-    // inline tree (skipped for OSR entries where pre-loop objects already reside on the heap).
-    let ea_plan = if osr_entry.is_none() {
+    // inline tree (run for Tier-2/T3/T4 and looping methods; skipped for OSR entries and cold
+    // non-looping Tier-1 compiles so C1-style startup compilation stays fast).
+    let ea_plan = if osr_entry.is_none() && (inliner.is_tier2() || root_has_loop) {
         ea::analyze_escape(
             target_isa,
             inliner,

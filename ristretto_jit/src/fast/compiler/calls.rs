@@ -755,6 +755,52 @@ pub(super) fn emit_invoke(
                 let bc = builder.ins().popcnt(v);
                 return stack.push_int(builder, bc);
             }
+            KnownIntrinsic::IntRotateLeft => {
+                let dist = stack.pop_int(builder)?;
+                let v = stack.pop_int(builder)?;
+                let r = builder.ins().rotl(v, dist);
+                return stack.push_int(builder, r);
+            }
+            KnownIntrinsic::IntRotateRight => {
+                let dist = stack.pop_int(builder)?;
+                let v = stack.pop_int(builder)?;
+                let r = builder.ins().rotr(v, dist);
+                return stack.push_int(builder, r);
+            }
+            KnownIntrinsic::LongRotateLeft => {
+                let dist = stack.pop_int(builder)?;
+                let v = stack.pop_long(builder)?;
+                let r = builder.ins().rotl(v, dist);
+                return stack.push_long(builder, r);
+            }
+            KnownIntrinsic::LongRotateRight => {
+                let dist = stack.pop_int(builder)?;
+                let v = stack.pop_long(builder)?;
+                let r = builder.ins().rotr(v, dist);
+                return stack.push_long(builder, r);
+            }
+            KnownIntrinsic::IntReverseBytes => {
+                let v = stack.pop_int(builder)?;
+                let r = builder.ins().bswap(v);
+                return stack.push_int(builder, r);
+            }
+            KnownIntrinsic::LongReverseBytes => {
+                let v = stack.pop_long(builder)?;
+                let r = builder.ins().bswap(v);
+                return stack.push_long(builder, r);
+            }
+            KnownIntrinsic::ShortReverseBytes => {
+                let v = stack.pop_int(builder)?;
+                let swapped = builder.ins().bswap(v);
+                let r = builder.ins().sshr_imm_s(swapped, 16);
+                return stack.push_int(builder, r);
+            }
+            KnownIntrinsic::CharReverseBytes => {
+                let v = stack.pop_int(builder)?;
+                let swapped = builder.ins().bswap(v);
+                let r = builder.ins().ushr_imm_s(swapped, 16);
+                return stack.push_int(builder, r);
+            }
             KnownIntrinsic::MathMinInt => {
                 let b = stack.pop_int(builder)?;
                 let a = stack.pop_int(builder)?;
@@ -804,6 +850,33 @@ pub(super) fn emit_invoke(
                 let r = builder.ins().sqrt(v);
                 return stack.push_double(builder, r);
             }
+            KnownIntrinsic::MathFloor => {
+                let v = stack.pop_double(builder)?;
+                let r = builder.ins().floor(v);
+                return stack.push_double(builder, r);
+            }
+            KnownIntrinsic::MathCeil => {
+                let v = stack.pop_double(builder)?;
+                let r = builder.ins().ceil(v);
+                return stack.push_double(builder, r);
+            }
+            KnownIntrinsic::MathRint => {
+                let v = stack.pop_double(builder)?;
+                let r = builder.ins().nearest(v);
+                return stack.push_double(builder, r);
+            }
+            KnownIntrinsic::MathCopySignDouble => {
+                let sign = stack.pop_double(builder)?;
+                let mag = stack.pop_double(builder)?;
+                let r = builder.ins().fcopysign(mag, sign);
+                return stack.push_double(builder, r);
+            }
+            KnownIntrinsic::MathCopySignFloat => {
+                let sign = stack.pop_float(builder)?;
+                let mag = stack.pop_float(builder)?;
+                let r = builder.ins().fcopysign(mag, sign);
+                return stack.push_float(builder, r);
+            }
             KnownIntrinsic::MathSin => {
                 let v = stack.pop_double(builder)?;
                 let call = builder.ins().call(emit.helpers.sin, &[v]);
@@ -823,10 +896,37 @@ pub(super) fn emit_invoke(
                 let r = builder.ins().fma(a, b, c);
                 return stack.push_double(builder, r);
             }
+            KnownIntrinsic::MathFmaFloat => {
+                let c = stack.pop_float(builder)?;
+                let b = stack.pop_float(builder)?;
+                let a = stack.pop_float(builder)?;
+                let r = builder.ins().fma(a, b, c);
+                return stack.push_float(builder, r);
+            }
+            KnownIntrinsic::MathMultiplyHigh => {
+                let b = stack.pop_long(builder)?;
+                let a = stack.pop_long(builder)?;
+                let r = builder.ins().smulhi(a, b);
+                return stack.push_long(builder, r);
+            }
+            KnownIntrinsic::MathUnsignedMultiplyHigh => {
+                let b = stack.pop_long(builder)?;
+                let a = stack.pop_long(builder)?;
+                let r = builder.ins().umulhi(a, b);
+                return stack.push_long(builder, r);
+            }
             KnownIntrinsic::DoubleToRawLongBits => {
                 let v = stack.pop_double(builder)?;
                 let bits = builder.ins().bitcast(types::I64, MemFlagsData::new(), v);
                 return stack.push_long(builder, bits);
+            }
+            KnownIntrinsic::DoubleToLongBits => {
+                let v = stack.pop_double(builder)?;
+                let bits = builder.ins().bitcast(types::I64, MemFlagsData::new(), v);
+                let is_nan = builder.ins().fcmp(FloatCC::Unordered, v, v);
+                let canon = builder.ins().iconst(types::I64, 0x7ff8_0000_0000_0000_u64 as i64);
+                let r = builder.ins().select(is_nan, canon, bits);
+                return stack.push_long(builder, r);
             }
             KnownIntrinsic::DoubleLongBitsToDouble => {
                 let bits = stack.pop_long(builder)?;
@@ -837,6 +937,14 @@ pub(super) fn emit_invoke(
                 let v = stack.pop_float(builder)?;
                 let bits = builder.ins().bitcast(types::I32, MemFlagsData::new(), v);
                 return stack.push_int(builder, bits);
+            }
+            KnownIntrinsic::FloatToIntBits => {
+                let v = stack.pop_float(builder)?;
+                let bits = builder.ins().bitcast(types::I32, MemFlagsData::new(), v);
+                let is_nan = builder.ins().fcmp(FloatCC::Unordered, v, v);
+                let canon = builder.ins().iconst(types::I32, 0x7fc0_0000_i64);
+                let r = builder.ins().select(is_nan, canon, bits);
+                return stack.push_int(builder, r);
             }
             KnownIntrinsic::FloatIntBitsToFloat => {
                 let bits = stack.pop_int(builder)?;

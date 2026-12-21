@@ -170,6 +170,39 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                 }
             }
 
+            // Fast synchronous dispatch for `MethodHandle.{invokeExact, invokeBasic}` via cached
+            // `MhPlan` keyed by `MethodHandle` 48-bit monotonic `ObjectId`.
+            if !ic_ptr.is_null()
+                && let Some(&raw_recv) = raw_args_slice.first()
+                && raw_recv != 0
+                && let Some((is_exact, site_mt_id)) = ic_table.lookup_mh_site(ic_ptr as usize)
+                && let Some(compiler) = vm_ctx.vm.compiler()
+            {
+                // SAFETY: `raw_recv` is non-null and rooted by the caller's ShadowFrame.
+                let mh_id = unsafe {
+                    vm_ctx
+                        .gc
+                        .flat_object_identity(raw_recv as usize as *mut ObjectHeader)
+                }
+                .to_i64()
+                .cast_unsigned();
+                if let Some(cached) = compiler.lookup_mh_plan(mh_id)
+                    && (!is_exact || cached.mh_type_id == site_mt_id)
+                    && let Some(plan) = cached.plan
+                    && raw_args_slice.len() == plan.param_count() + 1
+                {
+                    if crate::perf_profile::is_enabled() {
+                        crate::perf_profile::record_invoke_mega_hit();
+                    }
+                    return super::mh_plan::execute_mh_plan(
+                        jit_ctx,
+                        vm_ctx,
+                        &plan,
+                        &raw_args_slice[1..],
+                    );
+                }
+            }
+
             // SAFETY: `class_ptr` is an `Arc<CompiledClassOwner>` pointer retained by the compiled function's IC table.
             let owner = unsafe { arc_owner_from_ptr(class_ptr) };
             let caller_class = owner.class.clone();
@@ -232,7 +265,7 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
             // Synchronously parse the symbolic method descriptor and root every reference
             // argument (including receiver) BEFORE entering the async future so cooperative
             // `wasm32` suspension never leaves raw `ObjectHeader` pointers unrooted across `.await`.
-            let pre_rooted: Option<(Vec<Value>, Option<FieldType>, u32)> = u16::try_from(cp_idx)
+            let pre_rooted: Option<(Vec<Value>, Vec<FieldType>, Option<FieldType>, u32)> = u16::try_from(cp_idx)
                 .ok()
                 .and_then(|cp_index| {
                     caller_cf
@@ -273,7 +306,7 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                     for (ft, raw) in param_types.iter().zip(arg_iter) {
                         parameters.push(decode_field_bits(&gc, ft, raw as i64));
                     }
-                    (parameters, ret_type, recv_tid)
+                    (parameters, param_types, ret_type, recv_tid)
                 });
             let raw_args_for_async = raw_args.clone();
             let thread_fin = thread.clone();
@@ -294,8 +327,8 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                         invoke_kind,
                     )
                     .await?;
-                    let (parameters, ret_type, recv_tid) = if let Some(pre) = pre_rooted {
-                        pre
+                    let (parameters, param_types_for_mh, ret_type, recv_tid) = if let Some((p, pt, rt, rtid)) = pre_rooted {
+                        (p, pt, rt, rtid)
                     } else {
                         let desc = JavaStr::cow_from_str(&resolved.method_descriptor);
                         let (param_types, ret_type) = FieldType::parse_method_descriptor(&desc)?;
@@ -321,7 +354,7 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                         for (ft, raw) in param_types.iter().zip(arg_iter) {
                             parameters.push(decode_field_bits(&gc, ft, raw as i64));
                         }
-                        (parameters, ret_type, recv_tid)
+                        (parameters, param_types, ret_type, recv_tid)
                     };
 
                     let (target_class, target_method, intrinsic) = match invoke_kind {
@@ -559,6 +592,67 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                     } else {
                         None
                     };
+                    let promoted_mh_site = if resolved.is_polymorphic
+                        && resolved.declaring_class.name() == "java/lang/invoke/MethodHandle"
+                        && matches!(resolved.method.name(), "invokeExact" | "invokeBasic")
+                        && !vm.is_debug_active()
+                        && !thread.has_mounted_continuation()
+                        && let Some(compiler) = vm.compiler()
+                        && let Some(mh_val @ Value::Object(Some(mh_gc))) = parameters.first()
+                    {
+                        let is_exact = resolved.method.name() == "invokeExact";
+                        let site_mt_id = if is_exact {
+                            call_site_type.as_ref().and_then(|v| match v {
+                                Value::Object(Some(mt_gc)) => {
+                                    Some(mt_gc.identity().to_i64().cast_unsigned())
+                                }
+                                _ => None,
+                            })
+                        } else {
+                            Some(0u64)
+                        };
+                        if let Some(site_mt_id) = site_mt_id {
+                            let mh_id = mh_gc.identity().to_i64().cast_unsigned();
+                            if compiler.lookup_mh_plan(mh_id).is_none() {
+                                let mh_type_id = mh_val
+                                    .as_object_ref()
+                                    .ok()
+                                    .and_then(|o| o.value("type").ok())
+                                    .and_then(|v| match v {
+                                        Value::Object(Some(mt_gc)) => {
+                                            Some(mt_gc.identity().to_i64().cast_unsigned())
+                                        }
+                                        _ => None,
+                                    })
+                                    .unwrap_or(0);
+                                let plan = if mh_type_id != 0 {
+                                    super::mh_plan::try_build_mh_plan(
+                                        &vm,
+                                        &thread,
+                                        &gc,
+                                        mh_val,
+                                        &param_types_for_mh,
+                                        ret_type.as_ref(),
+                                        false,
+                                    )
+                                    .await
+                                    .ok()
+                                    .flatten()
+                                } else {
+                                    None
+                                };
+                                compiler.insert_mh_plan(
+                                    mh_id,
+                                    crate::jit::CachedMhPlan { mh_type_id, plan },
+                                );
+                            }
+                            Some((is_exact, site_mt_id))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
                     let permanently_slow = !direct_jit_eligible
                         || vm
                             .compiler()
@@ -570,6 +664,7 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                         ret_type,
                         promoted_callee,
                         promoted_varhandle,
+                        promoted_mh_site,
                         profile_target,
                         recv_tid,
                         devirtualizable,
@@ -744,11 +839,22 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                     ret_type,
                     promoted_callee,
                     promoted_varhandle,
+                    promoted_mh_site,
                     profile_target: _,
                     recv_tid,
                     devirtualizable,
                     mark_slow_only,
                 }) => {
+                    if let Some((is_exact, site_mt_id)) = promoted_mh_site
+                        && !ic_ptr.is_null()
+                    {
+                        let _ = ic_table.insert_mh_site(
+                            call_epoch,
+                            ic_ptr as usize,
+                            is_exact,
+                            site_mt_id,
+                        );
+                    }
                     if let Some((vh_entry, vh_fn, vh_ret_cls)) = promoted_varhandle
                         && !ic_ptr.is_null()
                     {
@@ -935,6 +1041,7 @@ enum InvokeSlowOutcome {
         ret_type: Option<FieldType>,
         promoted_callee: Option<Arc<FastFunction>>,
         promoted_varhandle: Option<(VarHandleFastEntry, Arc<FastFunction>, Option<Arc<Class>>)>,
+        promoted_mh_site: Option<(bool, u64)>,
         profile_target: Option<String>,
         recv_tid: u32,
         devirtualizable: bool,

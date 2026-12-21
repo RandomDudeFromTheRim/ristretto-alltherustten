@@ -235,6 +235,38 @@ pub(crate) fn cache_key(method: &Arc<Method>) -> usize {
         ))
     )
 ))]
+#[cfg(any(
+    target_family = "wasm",
+    all(
+        target_endian = "little",
+        target_pointer_width = "64",
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_os = "dragonfly",
+            target_os = "solaris"
+        ))
+    )
+))]
+#[derive(Clone)]
+pub(crate) struct CachedMhPlan {
+    pub(crate) mh_type_id: u64,
+    pub(crate) plan: Option<Arc<crate::fast_jit::MhPlan>>,
+}
+
+#[cfg(any(
+    target_family = "wasm",
+    all(
+        target_endian = "little",
+        target_pointer_width = "64",
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_os = "dragonfly",
+            target_os = "solaris"
+        ))
+    )
+))]
 struct FastCacheEntry {
     declaring_class_ptr: usize,
     inlined_class_ptrs: Vec<usize>,
@@ -773,6 +805,23 @@ pub struct Compiler {
         )
     ))]
     call_target_callers: DashMap<usize, Vec<usize>>,
+    /// Bounded cache mapping `MethodHandle` stable 48-bit `ObjectId` -> compiled synchronous
+    /// `MhPlan` for zero-async `MethodHandle.{invokeExact, invokeBasic}` dispatch. Cleared on
+    /// `invalidate_all`, `on_classes_unloaded`, `on_deopt`, and CHA invalidation.
+    #[cfg(any(
+        target_family = "wasm",
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )
+    ))]
+    mh_plan_cache: DashMap<u64, CachedMhPlan>,
     /// Per-method deoptimization trap counts for infinite-deopt-loop protection.
     #[cfg(any(
         target_family = "wasm",
@@ -915,6 +964,7 @@ impl Compiler {
                 tier2_tx: std::sync::Mutex::new(None),
                 shut_down: std::sync::atomic::AtomicBool::new(false),
                 call_target_callers: DashMap::new(),
+                mh_plan_cache: DashMap::new(),
                 deopt_counts: DashMap::new(),
                 batch_compilation_enabled: batch_compilation,
                 interpreted,
@@ -975,6 +1025,7 @@ impl Compiler {
             reopt_poll_ticks: std::sync::atomic::AtomicU32::new(0),
             shut_down: std::sync::atomic::AtomicBool::new(false),
             call_target_callers: DashMap::new(),
+            mh_plan_cache: DashMap::new(),
             deopt_counts: DashMap::new(),
             batch_compilation_enabled: batch_compilation,
             interpreted,
@@ -1062,6 +1113,7 @@ impl Compiler {
             self.reprofiled_mega.clear();
             self.reopt_candidate_methods.clear();
             self.call_target_callers.clear();
+            self.mh_plan_cache.clear();
             self.cha
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1161,6 +1213,7 @@ impl Compiler {
             }
             let dropped_methods: ahash::AHashSet<usize> = evict_drop.into_iter().collect();
             if !dropped_methods.is_empty() {
+                self.mh_plan_cache.clear();
                 self.call_target_callers.retain(|_, callers| {
                     callers.retain(|k| !dropped_methods.contains(k));
                     !callers.is_empty()
@@ -1437,6 +1490,7 @@ impl Compiler {
         )
     ))]
     fn invalidate_cha_dependents(&self, method_keys: &[usize]) {
+        self.mh_plan_cache.clear();
         let affected_set: ahash::AHashSet<usize> = method_keys.iter().copied().collect();
         let mut retired = self
             .retired_fast_functions
@@ -1713,6 +1767,7 @@ impl Compiler {
         )
     ))]
     pub(crate) fn on_deopt(&self, method_ptr: usize) {
+        self.mh_plan_cache.clear();
         const MAX_DEOPTS_BEFORE_INTERP: u32 = 4;
         let count = {
             let mut c = self.deopt_counts.entry(method_ptr).or_insert(0);
@@ -2186,6 +2241,46 @@ impl Compiler {
             if tx.is_none_or(|sender| sender.try_send(job).is_err()) {
                 self.tier2_in_flight.remove(&key);
             }
+        }
+    }
+
+    /// Looks up a cached synchronous [`MhPlan`] by `MethodHandle` `ObjectId`.
+    #[cfg(any(
+        target_family = "wasm",
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )
+    ))]
+    #[inline]
+    pub(crate) fn lookup_mh_plan(&self, mh_id: u64) -> Option<CachedMhPlan> {
+        self.mh_plan_cache.get(&mh_id).map(|e| e.value().clone())
+    }
+
+    /// Inserts a compiled [`MhPlan`] (or negative entry) into the bounded `MethodHandle` plan cache.
+    #[cfg(any(
+        target_family = "wasm",
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )
+    ))]
+    pub(crate) fn insert_mh_plan(&self, mh_id: u64, entry: CachedMhPlan) {
+        const MAX_MH_PLANS: usize = 16_384;
+        if mh_id != 0 && self.mh_plan_cache.len() < MAX_MH_PLANS {
+            self.mh_plan_cache.insert(mh_id, entry);
         }
     }
 
@@ -3241,12 +3336,14 @@ impl Compiler {
                 cname,
                 "java/lang/Math" | "java/lang/StrictMath" | "java/lang/Float" | "java/lang/Double"
             );
+        let profile_name = crate::perf_profile::is_enabled().then(|| format!("{cname}.{mname}"));
         let trampoline_desc = Arc::new(crate::fast_jit::SyncIntrinsicDesc {
             target: crate::fast_jit::SyncTrampolineTarget::Intrinsic(intrinsic),
             arg_kinds: arg_kinds.clone().into_boxed_slice(),
             ret_type,
             may_touch_monitors,
             pure_no_gc,
+            profile_name,
         });
         let trampoline_ptr = Arc::as_ptr(&trampoline_desc) as usize;
         let symbols = crate::fast_jit::fast_helper_symbols();
@@ -3318,6 +3415,7 @@ impl Compiler {
             ret_type: None,
             may_touch_monitors: false,
             pure_no_gc: false,
+            profile_name: None,
         });
         let trampoline_ptr = Arc::as_ptr(&trampoline_desc) as usize;
         let symbols = crate::fast_jit::fast_helper_symbols();
