@@ -39,7 +39,10 @@ use ristretto_classloader::{
 };
 use ristretto_gc::{GarbageCollector, HeapRef, ObjectHeader, TYPE_ID_DOUBLE_ARRAY};
 use ristretto_intrinsics::java::lang::invoke::methodhandlenatives::MemberNameFlags;
-use ristretto_jit::fast::{FastFunction, FastJitContext, FastShadowFrame, FastValueKind};
+use ristretto_jit::fast::{
+    FastFieldKind, FastFunction, FastJitContext, FastMhOp, FastMhPlanSpec, FastMhReturnNarrow,
+    FastShadowFrame, FastValueKind,
+};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -169,6 +172,16 @@ enum MhOp {
         args: Box<[u8]>,
         receiver_null_check: bool,
     },
+    /// Inline `ObjectMethods.hashCombiner(II)I` (`31 * a + b`).
+    HashCombine { dst: u8, a: u8, b: u8 },
+    /// Inline `ObjectMethods.eq` for `int`/`byte`/`short`/`char`/`boolean` (`(a as i32) == (b as i32)`).
+    EqI32 { dst: u8, a: u8, b: u8 },
+    /// Inline `ObjectMethods.eq` for `long` or `Object` reference identity (`a == b`).
+    EqI64 { dst: u8, a: u8, b: u8 },
+    /// Inline `Boolean.hashCode(Z)I` (`(src & 1) != 0 ? 1231 : 1237`).
+    BoolHashCode { dst: u8, src: u8 },
+    /// Inline `Long.hashCode(J)I` (`(int)(src ^ (src >>> 32))`).
+    LongHashCode { dst: u8, src: u8 },
     /// Branch to `target_pc` if `(regs[cond_reg] as i32) == 0`.
     BranchIfZero { cond_reg: u8, target_pc: u16 },
     /// Unconditional jump to `target_pc`.
@@ -179,6 +192,8 @@ enum MhOp {
 #[derive(Debug)]
 pub(crate) struct MhPlan {
     param_count: usize,
+    num_regs: usize,
+    has_calls_or_allocs: bool,
     ops: Box<[MhOp]>,
     result_reg: Option<u8>,
     ret_narrow: ReturnNarrow,
@@ -194,6 +209,290 @@ impl MhPlan {
     #[must_use]
     pub(crate) fn param_count(&self) -> usize {
         self.param_count
+    }
+
+    /// Attempts to lower this [`MhPlan`] into a [`FastMhPlanSpec`] for direct native Cranelift
+    /// compilation (zero FFI, zero Rust interpreter loop).
+    ///
+    /// Returns `None` if any operation requires the Rust interpreter fallback (e.g. non-final
+    /// `InstanceOf`/`CheckCast`, `PutInstanceField`, `PutStaticField`, `AllocAndInit`, referent
+    /// field reads, or an unverified `GetInstanceField` occurring after a side-effecting call).
+    #[cfg(not(target_family = "wasm"))]
+    #[must_use]
+    pub(crate) fn to_native_spec(
+        &self,
+        arg_kinds: &[FastValueKind],
+        return_kind: FastValueKind,
+        type_id_offset: u32,
+        fallback_desc_ptr: usize,
+    ) -> Option<FastMhPlanSpec> {
+        if self.num_regs > MAX_PLAN_REGS || arg_kinds.len() != self.param_count {
+            return None;
+        }
+        let ops_len = self.ops.len();
+        let mut branch_targets = vec![false; ops_len + 1];
+        for op in &self.ops {
+            match *op {
+                MhOp::BranchIfZero { target_pc, .. } | MhOp::Jump { target_pc } => {
+                    let t = usize::from(target_pc);
+                    if t > ops_len {
+                        return None;
+                    }
+                    branch_targets[t] = true;
+                }
+                _ => {}
+            }
+        }
+
+        // Registers proven non-null with exact `type_id` in the unconditional entry prefix,
+        // and along the current straight-line path since the last merge point.
+        let mut prefix_proven_tid: ahash::AHashMap<u8, u32> = ahash::AHashMap::default();
+        let mut local_proven_tid: ahash::AHashMap<u8, u32> = ahash::AHashMap::default();
+        let mut in_unconditional_prefix = true;
+        let mut seen_side_effect = false;
+        let mut native_ops = Vec::with_capacity(ops_len);
+
+        for (pc, op) in self.ops.iter().enumerate() {
+            if branch_targets[pc] {
+                in_unconditional_prefix = false;
+                local_proven_tid.clone_from(&prefix_proven_tid);
+            }
+            let written_dst: Option<u8> = match op {
+                MhOp::ConstBits { dst, bits } => {
+                    native_ops.push(FastMhOp::ConstBits {
+                        dst: *dst,
+                        bits: *bits,
+                    });
+                    Some(*dst)
+                }
+                MhOp::Copy {
+                    dst,
+                    src,
+                    dst_is_object,
+                } => {
+                    native_ops.push(FastMhOp::Copy {
+                        dst: *dst,
+                        src: *src,
+                        dst_is_object: *dst_is_object,
+                    });
+                    Some(*dst)
+                }
+                MhOp::CheckNull { obj_reg } => {
+                    native_ops.push(FastMhOp::CheckNull {
+                        obj_reg: *obj_reg,
+                        can_fallback: !seen_side_effect,
+                    });
+                    None
+                }
+                MhOp::InstanceOf {
+                    dst,
+                    obj_reg,
+                    exact_type_id,
+                    is_final_non_array,
+                    ..
+                } => {
+                    let tid = (*exact_type_id)?;
+                    if !*is_final_non_array {
+                        return None;
+                    }
+                    native_ops.push(FastMhOp::InstanceOfFinal {
+                        dst: *dst,
+                        obj_reg: *obj_reg,
+                        exact_type_id: tid,
+                    });
+                    Some(*dst)
+                }
+                MhOp::CheckCast {
+                    obj_reg,
+                    exact_type_id,
+                    is_final_non_array,
+                    ..
+                } => {
+                    let tid = (*exact_type_id)?;
+                    if !*is_final_non_array || seen_side_effect {
+                        return None;
+                    }
+                    native_ops.push(FastMhOp::CheckCastFinal {
+                        obj_reg: *obj_reg,
+                        exact_type_id: tid,
+                    });
+                    None
+                }
+                MhOp::GetInstanceField {
+                    dst,
+                    dst_is_object,
+                    obj_reg,
+                    expected_type_id,
+                    byte_offset,
+                    kind,
+                    is_volatile,
+                    is_referent,
+                    ..
+                } => {
+                    if *is_referent {
+                        return None;
+                    }
+                    let tid = (*expected_type_id)?;
+                    let already_proven = local_proven_tid.get(obj_reg) == Some(&tid);
+                    if !already_proven && seen_side_effect {
+                        return None;
+                    }
+                    native_ops.push(FastMhOp::GetInstanceField {
+                        dst: *dst,
+                        dst_is_object: *dst_is_object,
+                        obj_reg: *obj_reg,
+                        expected_type_id: tid,
+                        byte_offset: *byte_offset,
+                        kind: flat_to_fast_field_kind(*kind),
+                        is_volatile: *is_volatile,
+                        skip_null_and_type_check: already_proven,
+                    });
+                    if !already_proven {
+                        local_proven_tid.insert(*obj_reg, tid);
+                        if in_unconditional_prefix {
+                            prefix_proven_tid.insert(*obj_reg, tid);
+                        }
+                    }
+                    Some(*dst)
+                }
+                MhOp::GetStaticField {
+                    dst,
+                    dst_is_object,
+                    storage,
+                    kind,
+                    is_volatile,
+                } => {
+                    native_ops.push(FastMhOp::GetStaticField {
+                        dst: *dst,
+                        dst_is_object: *dst_is_object,
+                        cell_ptr: storage.raw_cell_ptr() as usize,
+                        kind: flat_to_fast_field_kind(*kind),
+                        is_volatile: *is_volatile,
+                    });
+                    Some(*dst)
+                }
+                MhOp::HashCombine { dst, a, b } => {
+                    native_ops.push(FastMhOp::HashCombine {
+                        dst: *dst,
+                        a: *a,
+                        b: *b,
+                    });
+                    Some(*dst)
+                }
+                MhOp::EqI32 { dst, a, b } => {
+                    native_ops.push(FastMhOp::EqI32 {
+                        dst: *dst,
+                        a: *a,
+                        b: *b,
+                    });
+                    Some(*dst)
+                }
+                MhOp::EqI64 { dst, a, b } => {
+                    native_ops.push(FastMhOp::EqI64 {
+                        dst: *dst,
+                        a: *a,
+                        b: *b,
+                    });
+                    Some(*dst)
+                }
+                MhOp::BoolHashCode { dst, src } => {
+                    native_ops.push(FastMhOp::BoolHashCode {
+                        dst: *dst,
+                        src: *src,
+                    });
+                    Some(*dst)
+                }
+                MhOp::LongHashCode { dst, src } => {
+                    native_ops.push(FastMhOp::LongHashCode {
+                        dst: *dst,
+                        src: *src,
+                    });
+                    Some(*dst)
+                }
+                MhOp::CallFast {
+                    dst,
+                    dst_is_object,
+                    callee,
+                    args,
+                    receiver_null_check,
+                } => {
+                    let fn_ptr = callee.entry_point_addr();
+                    if fn_ptr == 0 {
+                        return None;
+                    }
+                    native_ops.push(FastMhOp::CallFast {
+                        dst: *dst,
+                        dst_is_object: *dst_is_object,
+                        fn_ptr,
+                        args: args.clone(),
+                        receiver_null_check: *receiver_null_check,
+                        can_fallback_npe: !seen_side_effect,
+                    });
+                    seen_side_effect = true;
+                    *dst
+                }
+                MhOp::BranchIfZero {
+                    cond_reg,
+                    target_pc,
+                } => {
+                    in_unconditional_prefix = false;
+                    native_ops.push(FastMhOp::BranchIfZero {
+                        cond_reg: *cond_reg,
+                        target_pc: *target_pc,
+                    });
+                    None
+                }
+                MhOp::Jump { target_pc } => {
+                    in_unconditional_prefix = false;
+                    native_ops.push(FastMhOp::Jump {
+                        target_pc: *target_pc,
+                    });
+                    None
+                }
+                MhOp::PutInstanceField { .. }
+                | MhOp::PutStaticField { .. }
+                | MhOp::AllocAndInit { .. } => return None,
+            };
+            if let Some(d) = written_dst {
+                local_proven_tid.remove(&d);
+                prefix_proven_tid.remove(&d);
+            }
+        }
+
+        let ret_narrow = match self.ret_narrow {
+            ReturnNarrow::None => FastMhReturnNarrow::None,
+            ReturnNarrow::Boolean => FastMhReturnNarrow::Boolean,
+            ReturnNarrow::Byte => FastMhReturnNarrow::Byte,
+            ReturnNarrow::Char => FastMhReturnNarrow::Char,
+            ReturnNarrow::Short => FastMhReturnNarrow::Short,
+        };
+
+        Some(FastMhPlanSpec {
+            num_regs: self.num_regs,
+            arg_kinds: arg_kinds.to_vec(),
+            return_kind,
+            ops: native_ops,
+            result_reg: self.result_reg,
+            ret_narrow,
+            type_id_offset,
+            fallback_desc_ptr,
+        })
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[inline]
+fn flat_to_fast_field_kind(kind: FlatFieldKind) -> FastFieldKind {
+    match kind {
+        FlatFieldKind::Boolean => FastFieldKind::Boolean,
+        FlatFieldKind::Byte => FastFieldKind::Byte,
+        FlatFieldKind::Char => FastFieldKind::Char,
+        FlatFieldKind::Short => FastFieldKind::Short,
+        FlatFieldKind::Int => FastFieldKind::Int,
+        FlatFieldKind::Long => FastFieldKind::Long,
+        FlatFieldKind::Float => FastFieldKind::Float,
+        FlatFieldKind::Double => FastFieldKind::Double,
+        FlatFieldKind::Reference => FastFieldKind::Reference,
     }
 }
 
@@ -217,8 +516,25 @@ pub(super) fn execute_mh_plan(
     plan: &MhPlan,
     raw_args: &[u64],
 ) -> i64 {
-    let mut regs = [0u64; MAX_PLAN_REGS];
-    let mut roots: [Option<GcObject>; MAX_PLAN_REGS] = [const { None }; MAX_PLAN_REGS];
+    let mut small_regs = [0u64; 16];
+    let mut big_regs: Vec<u64>;
+    let regs: &mut [u64] = if plan.num_regs <= small_regs.len() {
+        &mut small_regs[..plan.num_regs]
+    } else {
+        big_regs = vec![0u64; plan.num_regs];
+        &mut big_regs
+    };
+    let needs_roots = plan.has_calls_or_allocs;
+    let mut small_roots: [Option<GcObject>; 16] = [const { None }; 16];
+    let mut big_roots: Vec<Option<GcObject>>;
+    let roots: &mut [Option<GcObject>] = if !needs_roots {
+        &mut []
+    } else if plan.num_regs <= small_roots.len() {
+        &mut small_roots[..plan.num_regs]
+    } else {
+        big_roots = vec![None; plan.num_regs];
+        &mut big_roots
+    };
 
     if let Some(dst_slice) = regs.get_mut(..plan.param_count)
         && let Some(src_slice) = raw_args.get(..plan.param_count)
@@ -239,7 +555,7 @@ pub(super) fn execute_mh_plan(
                 if let Some(slot) = regs.get_mut(idx) {
                     *slot = *bits;
                 }
-                if let Some(root) = roots.get_mut(idx) {
+                if needs_roots && let Some(root) = roots.get_mut(idx) {
                     *root = None;
                 }
             }
@@ -254,7 +570,7 @@ pub(super) fn execute_mh_plan(
                 if let Some(slot) = regs.get_mut(dst_idx) {
                     *slot = val;
                 }
-                if *dst_is_object {
+                if needs_roots && *dst_is_object {
                     let cloned = roots.get(src_idx).and_then(Clone::clone);
                     if let Some(root) = roots.get_mut(dst_idx) {
                         *root = cloned;
@@ -373,7 +689,7 @@ pub(super) fn execute_mh_plan(
                 if let Some(slot) = regs.get_mut(dst_idx) {
                     *slot = bits;
                 }
-                if *dst_is_object && let Some(root) = roots.get_mut(dst_idx) {
+                if needs_roots && *dst_is_object && let Some(root) = roots.get_mut(dst_idx) {
                     *root = if bits == 0 {
                         None
                     } else {
@@ -537,7 +853,7 @@ pub(super) fn execute_mh_plan(
                 if let Some(slot) = regs.get_mut(dst_idx) {
                     *slot = encoded;
                 }
-                if *dst_is_object && let Some(root) = roots.get_mut(dst_idx) {
+                if needs_roots && *dst_is_object && let Some(root) = roots.get_mut(dst_idx) {
                     *root = if encoded == 0 {
                         None
                     } else {
@@ -669,7 +985,7 @@ pub(super) fn execute_mh_plan(
                     if let Some(slot) = regs.get_mut(dst_idx) {
                         *slot = ret;
                     }
-                    if *dst_is_object && let Some(root) = roots.get_mut(dst_idx) {
+                    if needs_roots && *dst_is_object && let Some(root) = roots.get_mut(dst_idx) {
                         *root = if ret == 0 {
                             None
                         } else {
@@ -679,6 +995,41 @@ pub(super) fn execute_mh_plan(
                             )
                         };
                     }
+                }
+            }
+            MhOp::HashCombine { dst, a, b } => {
+                let va = regs.get(usize::from(*a)).copied().unwrap_or(0) as i32;
+                let vb = regs.get(usize::from(*b)).copied().unwrap_or(0) as i32;
+                let combined = va.wrapping_mul(31).wrapping_add(vb);
+                if let Some(slot) = regs.get_mut(usize::from(*dst)) {
+                    *slot = i64::from(combined) as u64;
+                }
+            }
+            MhOp::EqI32 { dst, a, b } => {
+                let va = regs.get(usize::from(*a)).copied().unwrap_or(0) as i32;
+                let vb = regs.get(usize::from(*b)).copied().unwrap_or(0) as i32;
+                if let Some(slot) = regs.get_mut(usize::from(*dst)) {
+                    *slot = u64::from(va == vb);
+                }
+            }
+            MhOp::EqI64 { dst, a, b } => {
+                let va = regs.get(usize::from(*a)).copied().unwrap_or(0);
+                let vb = regs.get(usize::from(*b)).copied().unwrap_or(0);
+                if let Some(slot) = regs.get_mut(usize::from(*dst)) {
+                    *slot = u64::from(va == vb);
+                }
+            }
+            MhOp::BoolHashCode { dst, src } => {
+                let v = regs.get(usize::from(*src)).copied().unwrap_or(0);
+                if let Some(slot) = regs.get_mut(usize::from(*dst)) {
+                    *slot = if (v & 1) != 0 { 1231 } else { 1237 };
+                }
+            }
+            MhOp::LongHashCode { dst, src } => {
+                let v = regs.get(usize::from(*src)).copied().unwrap_or(0);
+                let h = (v ^ (v >> 32)) as i32;
+                if let Some(slot) = regs.get_mut(usize::from(*dst)) {
+                    *slot = i64::from(h) as u64;
                 }
             }
             MhOp::BranchIfZero {
@@ -696,12 +1047,9 @@ pub(super) fn execute_mh_plan(
         }
     }
 
-    let result = plan
-        .result_reg
+    plan.result_reg
         .and_then(|r| regs.get(usize::from(r)).copied())
-        .map_or(0, |bits| plan.ret_narrow.apply(bits));
-    drop(roots);
-    result
+        .map_or(0, |bits| plan.ret_narrow.apply(bits))
 }
 
 #[cold]
@@ -1502,6 +1850,143 @@ impl<'a> PlanBuilder<'a> {
             }));
         }
 
+        // 4b. Inline pure JDK primitive helpers used by Java 21 `record` (`ObjectMethods.bootstrap`)
+        //     directly into `MhOp`s so primitive-field record `hashCode()` / `equals()` become
+        //     zero-call, zero-shadow-frame native Cranelift leaf functions.
+        if ref_kind == ReferenceKind::InvokeStatic {
+            if target_class_name == "java/lang/runtime/ObjectMethods" {
+                if member_name == "hashCombiner" && args.len() == 2 {
+                    let (Some(a), Some(b)) = (
+                        self.materialize_val(&args[0], FastValueKind::Int),
+                        self.materialize_val(&args[1], FastValueKind::Int),
+                    ) else {
+                        return Ok(None);
+                    };
+                    let Some(dst) = self.alloc_reg() else {
+                        return Ok(None);
+                    };
+                    if self.push_op(MhOp::HashCombine { dst, a, b }).is_none() {
+                        return Ok(None);
+                    }
+                    return Ok(Some(PlanVal::Reg {
+                        reg: dst,
+                        kind: FastValueKind::Int,
+                    }));
+                }
+                if member_name == "eq" && args.len() == 2 {
+                    let Some(member_descriptor) =
+                        resolve_member_descriptor(self.thread, member_type_val.clone(), member_desc_val.clone()).await
+                    else {
+                        return Ok(None);
+                    };
+                    match member_descriptor.as_str() {
+                        "(II)Z" | "(BB)Z" | "(SS)Z" | "(CC)Z" | "(ZZ)Z" => {
+                            let (Some(a), Some(b)) = (
+                                self.materialize_val(&args[0], FastValueKind::Int),
+                                self.materialize_val(&args[1], FastValueKind::Int),
+                            ) else {
+                                return Ok(None);
+                            };
+                            let Some(dst) = self.alloc_reg() else {
+                                return Ok(None);
+                            };
+                            if self.push_op(MhOp::EqI32 { dst, a, b }).is_none() {
+                                return Ok(None);
+                            }
+                            return Ok(Some(PlanVal::Reg {
+                                reg: dst,
+                                kind: FastValueKind::Int,
+                            }));
+                        }
+                        "(JJ)Z" => {
+                            let (Some(a), Some(b)) = (
+                                self.materialize_val(&args[0], FastValueKind::Long),
+                                self.materialize_val(&args[1], FastValueKind::Long),
+                            ) else {
+                                return Ok(None);
+                            };
+                            let Some(dst) = self.alloc_reg() else {
+                                return Ok(None);
+                            };
+                            if self.push_op(MhOp::EqI64 { dst, a, b }).is_none() {
+                                return Ok(None);
+                            }
+                            return Ok(Some(PlanVal::Reg {
+                                reg: dst,
+                                kind: FastValueKind::Int,
+                            }));
+                        }
+                        "(Ljava/lang/Object;Ljava/lang/Object;)Z" => {
+                            let (Some(a), Some(b)) = (
+                                self.materialize_val(&args[0], FastValueKind::Object),
+                                self.materialize_val(&args[1], FastValueKind::Object),
+                            ) else {
+                                return Ok(None);
+                            };
+                            let Some(dst) = self.alloc_reg() else {
+                                return Ok(None);
+                            };
+                            if self.push_op(MhOp::EqI64 { dst, a, b }).is_none() {
+                                return Ok(None);
+                            }
+                            return Ok(Some(PlanVal::Reg {
+                                reg: dst,
+                                kind: FastValueKind::Int,
+                            }));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if member_name == "hashCode" && args.len() == 1 {
+                match target_class_name.as_str() {
+                    "java/lang/Integer"
+                    | "java/lang/Byte"
+                    | "java/lang/Short"
+                    | "java/lang/Character" => {
+                        let Some(src) = self.materialize_val(&args[0], FastValueKind::Int) else {
+                            return Ok(None);
+                        };
+                        return Ok(Some(PlanVal::Reg {
+                            reg: src,
+                            kind: FastValueKind::Int,
+                        }));
+                    }
+                    "java/lang/Boolean" => {
+                        let Some(src) = self.materialize_val(&args[0], FastValueKind::Int) else {
+                            return Ok(None);
+                        };
+                        let Some(dst) = self.alloc_reg() else {
+                            return Ok(None);
+                        };
+                        if self.push_op(MhOp::BoolHashCode { dst, src }).is_none() {
+                            return Ok(None);
+                        }
+                        return Ok(Some(PlanVal::Reg {
+                            reg: dst,
+                            kind: FastValueKind::Int,
+                        }));
+                    }
+                    "java/lang/Long" => {
+                        let Some(src) = self.materialize_val(&args[0], FastValueKind::Long) else {
+                            return Ok(None);
+                        };
+                        let Some(dst) = self.alloc_reg() else {
+                            return Ok(None);
+                        };
+                        if self.push_op(MhOp::LongHashCode { dst, src }).is_none() {
+                            return Ok(None);
+                        }
+                        return Ok(Some(PlanVal::Reg {
+                            reg: dst,
+                            kind: FastValueKind::Int,
+                        }));
+                    }
+                    _ => {}
+                }
+            }
+        }
+
         // 5. Regular InvokeStatic / InvokeSpecial / final InvokeVirtual leaf call.
         if !matches!(
             ref_kind,
@@ -2057,8 +2542,14 @@ pub(super) async fn try_build_mh_plan(
         Some(reg)
     };
 
+    let has_calls_or_allocs = builder
+        .ops
+        .iter()
+        .any(|op| matches!(op, MhOp::CallFast { .. } | MhOp::AllocAndInit { .. }));
     Ok(Some(Arc::new(MhPlan {
         param_count: param_types.len(),
+        num_regs: builder.next_reg,
+        has_calls_or_allocs,
         ops: builder.ops.into_boxed_slice(),
         result_reg,
         ret_narrow: ReturnNarrow::from_return_type(ret_type),
@@ -2125,8 +2616,14 @@ pub(super) async fn try_compile_mh_plan_fast(
         Some(reg)
     };
 
+    let has_calls_or_allocs = builder
+        .ops
+        .iter()
+        .any(|op| matches!(op, MhOp::CallFast { .. } | MhOp::AllocAndInit { .. }));
     let plan = Arc::new(MhPlan {
         param_count: param_types.len(),
+        num_regs: builder.next_reg,
+        has_calls_or_allocs,
         ops: builder.ops.into_boxed_slice(),
         result_reg,
         ret_narrow: ReturnNarrow::from_return_type(ret_type),

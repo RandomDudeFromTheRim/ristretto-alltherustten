@@ -822,6 +822,7 @@ pub struct Compiler {
         )
     ))]
     mh_plan_cache: DashMap<u64, CachedMhPlan>,
+    mh_seen_once: dashmap::DashSet<u64>,
     /// Per-method deoptimization trap counts for infinite-deopt-loop protection.
     #[cfg(any(
         target_family = "wasm",
@@ -965,6 +966,7 @@ impl Compiler {
                 shut_down: std::sync::atomic::AtomicBool::new(false),
                 call_target_callers: DashMap::new(),
                 mh_plan_cache: DashMap::new(),
+                mh_seen_once: dashmap::DashSet::new(),
                 deopt_counts: DashMap::new(),
                 batch_compilation_enabled: batch_compilation,
                 interpreted,
@@ -1026,6 +1028,7 @@ impl Compiler {
             shut_down: std::sync::atomic::AtomicBool::new(false),
             call_target_callers: DashMap::new(),
             mh_plan_cache: DashMap::new(),
+            mh_seen_once: dashmap::DashSet::new(),
             deopt_counts: DashMap::new(),
             batch_compilation_enabled: batch_compilation,
             interpreted,
@@ -1114,6 +1117,7 @@ impl Compiler {
             self.reopt_candidate_methods.clear();
             self.call_target_callers.clear();
             self.mh_plan_cache.clear();
+            self.mh_seen_once.clear();
             self.cha
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1214,6 +1218,7 @@ impl Compiler {
             let dropped_methods: ahash::AHashSet<usize> = evict_drop.into_iter().collect();
             if !dropped_methods.is_empty() {
                 self.mh_plan_cache.clear();
+            self.mh_seen_once.clear();
                 self.call_target_callers.retain(|_, callers| {
                     callers.retain(|k| !dropped_methods.contains(k));
                     !callers.is_empty()
@@ -1491,6 +1496,7 @@ impl Compiler {
     ))]
     fn invalidate_cha_dependents(&self, method_keys: &[usize]) {
         self.mh_plan_cache.clear();
+        self.mh_seen_once.clear();
         let affected_set: ahash::AHashSet<usize> = method_keys.iter().copied().collect();
         let mut retired = self
             .retired_fast_functions
@@ -1768,6 +1774,7 @@ impl Compiler {
     ))]
     pub(crate) fn on_deopt(&self, method_ptr: usize) {
         self.mh_plan_cache.clear();
+        self.mh_seen_once.clear();
         const MAX_DEOPTS_BEFORE_INTERP: u32 = 4;
         let count = {
             let mut c = self.deopt_counts.entry(method_ptr).or_insert(0);
@@ -2261,6 +2268,40 @@ impl Compiler {
     #[inline]
     pub(crate) fn lookup_mh_plan(&self, mh_id: u64) -> Option<CachedMhPlan> {
         self.mh_plan_cache.get(&mh_id).map(|e| e.value().clone())
+    }
+
+    /// Records that `mh_id` was invoked at a `MethodHandle.{invokeExact,invokeBasic}` site.
+    ///
+    /// Returns `true` if `mh_id` was ALREADY observed before (call #2+), gating `try_build_mh_plan`
+    /// so one-shot lambda constructor handles (`InnerClassLambdaMetafactory`) do not trigger
+    /// thousands of wasted Cranelift compiles.
+    #[cfg(any(
+        target_family = "wasm",
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )
+    ))]
+    #[inline]
+    pub(crate) fn mark_mh_seen(&self, mh_id: u64) -> bool {
+        const MAX_SEEN_MHS: usize = 65_536;
+        if mh_id == 0 {
+            return false;
+        }
+        if self.mh_seen_once.contains(&mh_id) {
+            return true;
+        }
+        if self.mh_seen_once.len() < MAX_SEEN_MHS {
+            !self.mh_seen_once.insert(mh_id)
+        } else {
+            false
+        }
     }
 
     /// Inserts a compiled [`MhPlan`] (or negative entry) into the bounded `MethodHandle` plan cache.
@@ -3437,25 +3478,43 @@ impl Compiler {
         if self.interpreted {
             return None;
         }
+        let profile_name = crate::perf_profile::is_enabled().then(|| "MhPlan.fallback".to_owned());
         let trampoline_desc = Arc::new(crate::fast_jit::SyncIntrinsicDesc {
-            target: crate::fast_jit::SyncTrampolineTarget::MhPlan(plan),
+            target: crate::fast_jit::SyncTrampolineTarget::MhPlan(Arc::clone(&plan)),
             arg_kinds: arg_kinds.clone().into_boxed_slice(),
             ret_type: None,
             may_touch_monitors: false,
             pure_no_gc: false,
-            profile_name: None,
+            profile_name,
         });
         let trampoline_ptr = Arc::as_ptr(&trampoline_desc) as usize;
         let symbols = crate::fast_jit::fast_helper_symbols();
+        #[cfg(not(target_family = "wasm"))]
+        let native_spec = plan.to_native_spec(
+            &arg_kinds,
+            return_kind,
+            crate::fast_jit::flat_heap_abi(false, false).type_id_offset,
+            trampoline_ptr,
+        );
+        #[cfg(target_family = "wasm")]
+        let native_spec: Option<ristretto_jit::fast::FastMhPlanSpec> = None;
         let compile = || {
             with_compile_stack(|| {
-                self.fast_compiler.compile_sync_intrinsic_trampoline(
-                    arg_kinds,
-                    return_kind,
-                    trampoline_ptr,
-                    trampoline_desc as Arc<dyn std::any::Any + Send + Sync>,
-                    &symbols,
-                )
+                if let Some(spec) = native_spec.as_ref() {
+                    self.fast_compiler.compile_mh_plan_native(
+                        spec,
+                        trampoline_desc as Arc<dyn std::any::Any + Send + Sync>,
+                        &symbols,
+                    )
+                } else {
+                    self.fast_compiler.compile_sync_intrinsic_trampoline(
+                        arg_kinds,
+                        return_kind,
+                        trampoline_ptr,
+                        trampoline_desc as Arc<dyn std::any::Any + Send + Sync>,
+                        &symbols,
+                    )
+                }
             })
         };
         let function = if let Some(gc_ctx) = thread.gc_context() {

@@ -238,7 +238,9 @@ pub(crate) struct HelperDecls {
     unsafe_get_long_fast: HelperDecl,
     unsafe_get_int_fast: HelperDecl,
     unsafe_get_ref_fast: HelperDecl,
+    unsafe_put_ref_fast: HelperDecl,
     unsafe_cas_int_fast: HelperDecl,
+    unsafe_cas_long_fast: HelperDecl,
     unsafe_cas_ref_fast: HelperDecl,
     ref_get0_fast: HelperDecl,
     ref_refers_to0_fast: HelperDecl,
@@ -459,6 +461,18 @@ impl HelperDecls {
             &[ptr, types::I32, types::I64, types::I64, types::I32],
             &[types::I64],
         )?;
+        let unsafe_put_ref_fast = decl(
+            symbols::UNSAFE_PUT_REF_FAST,
+            &[
+                ptr,
+                types::I32,
+                types::I64,
+                types::I64,
+                types::I64,
+                types::I32,
+            ],
+            &[],
+        )?;
         let unsafe_cas_int_fast = decl(
             symbols::UNSAFE_CAS_INT_FAST,
             &[
@@ -468,6 +482,18 @@ impl HelperDecls {
                 types::I64,
                 types::I32,
                 types::I32,
+            ],
+            &[types::I32],
+        )?;
+        let unsafe_cas_long_fast = decl(
+            symbols::UNSAFE_CAS_LONG_FAST,
+            &[
+                ptr,
+                types::I32,
+                types::I64,
+                types::I64,
+                types::I64,
+                types::I64,
             ],
             &[types::I32],
         )?;
@@ -543,7 +569,9 @@ impl HelperDecls {
             unsafe_get_long_fast,
             unsafe_get_int_fast,
             unsafe_get_ref_fast,
+            unsafe_put_ref_fast,
             unsafe_cas_int_fast,
+            unsafe_cas_long_fast,
             unsafe_cas_ref_fast,
             ref_get0_fast,
             ref_refers_to0_fast,
@@ -578,6 +606,10 @@ impl HelperDecls {
 
     pub(crate) fn import_identity_hash_slow(&self, func: &mut Function) -> codegen::ir::FuncRef {
         self.identity_hash_slow.import_into(func)
+    }
+
+    pub(crate) fn import_throw_npe(&self, func: &mut Function) -> codegen::ir::FuncRef {
+        self.throw_npe.import_into(func)
     }
 
     pub(crate) fn import_into(&self, func: &mut Function) -> FastHelpers {
@@ -619,7 +651,9 @@ impl HelperDecls {
             unsafe_get_long_fast: self.unsafe_get_long_fast.import_into(func),
             unsafe_get_int_fast: self.unsafe_get_int_fast.import_into(func),
             unsafe_get_ref_fast: self.unsafe_get_ref_fast.import_into(func),
+            unsafe_put_ref_fast: self.unsafe_put_ref_fast.import_into(func),
             unsafe_cas_int_fast: self.unsafe_cas_int_fast.import_into(func),
+            unsafe_cas_long_fast: self.unsafe_cas_long_fast.import_into(func),
             unsafe_cas_ref_fast: self.unsafe_cas_ref_fast.import_into(func),
             ref_get0_fast: self.ref_get0_fast.import_into(func),
             ref_refers_to0_fast: self.ref_refers_to0_fast.import_into(func),

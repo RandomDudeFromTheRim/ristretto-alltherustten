@@ -14,10 +14,10 @@ pub use abi::{
     AastoreIc, AbiLayout, AllocIc, CallIc, CallIcMega, CallIcPopulateGuard, CallIcTarget,
     DeoptFrameDesc, DeoptReason, DeoptSite, FAST_INVOKE_INTERFACE, FAST_INVOKE_SPECIAL,
     FAST_INVOKE_STATIC, FAST_INVOKE_VIRTUAL, FastFieldKind, FastFunction, FastIcTable,
-    FastJitContext, FastShadowFrame, FastValueKind, FastVectorTypeIds, FieldIc, FlatHeapAbi,
-    IndyIc, InlineFrameEntry, LdcIc, MAX_FAST_CALL_DEPTH, MAX_REG_ARGS, MhSiteFastEntry,
-    PIC_ENTRIES, StaticIc, TYPE_CHECK_CACHE_LEN, TypeCheckIc, VarHandleFastEntry, WasmJitHost,
-    header_bits, symbols,
+    FastJitContext, FastMhOp, FastMhPlanSpec, FastMhReturnNarrow, FastShadowFrame, FastValueKind,
+    FastVectorTypeIds, FieldIc, FlatHeapAbi, IndyIc, InlineFrameEntry, LdcIc, MAX_FAST_CALL_DEPTH,
+    MAX_REG_ARGS, MhSiteFastEntry, PIC_ENTRIES, StaticIc, TYPE_CHECK_CACHE_LEN, TypeCheckIc,
+    VarHandleFastEntry, WasmJitHost, header_bits, symbols,
 };
 pub use compiler::{
     FastCompiler, InlineCalleeCallback, InlineCalleeKind, InlineProvider, ResolvedAllocInfo,

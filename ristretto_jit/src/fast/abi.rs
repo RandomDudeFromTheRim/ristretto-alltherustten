@@ -614,7 +614,7 @@ impl StaticIc {
 pub const TYPE_CHECK_CACHE_LEN: usize = 8;
 
 /// Number of negative concrete `type_id` cache slots per [`TypeCheckIc`] (`instanceof`).
-pub const TYPE_CHECK_NEG_CACHE_LEN: usize = 4;
+pub const TYPE_CHECK_NEG_CACHE_LEN: usize = 8;
 
 /// Inline cache slot for `checkcast` and `instanceof`.
 ///
@@ -635,6 +635,10 @@ pub struct TypeCheckIc {
     /// Raw `Arc::as_ptr` of the resolved target `Class` (retained in `FastIcTable::owners`),
     /// enabling zero-async synchronous subtype checks on `pos_tids`/`neg_tids` misses.
     pub target_class_ptr: AtomicUsize,
+    /// Relaxed rotation cursor for evicting slots `4..TYPE_CHECK_CACHE_LEN` on positive cache overflow.
+    pub pos_evict_cursor: AtomicU32,
+    /// Relaxed rotation cursor for evicting slots `4..TYPE_CHECK_NEG_CACHE_LEN` on negative cache overflow.
+    pub neg_evict_cursor: AtomicU32,
 }
 
 impl TypeCheckIc {
@@ -662,10 +666,13 @@ impl TypeCheckIc {
         (offset_of!(Self, neg_tids) + slot * size_of::<AtomicU32>()) as i32
     }
 
-    /// Records a verified positive concrete `type_id` into the first free `pos_tids` slot.
+    /// Records a verified positive concrete `type_id` into the first free `pos_tids` slot, or
+    /// rotates into slots `4..TYPE_CHECK_CACHE_LEN` once full so phase-shifted hot classes never
+    /// stay permanently evicted.
     ///
     /// Because Java class/interface inheritance is immutable once loaded (even across class
-    /// redefinition), published positive entries never become stale.
+    /// redefinition), every published positive `type_id` remains permanently valid under lock-free
+    /// concurrent reads.
     #[inline]
     pub fn record_positive_tid(&self, tid: u32) {
         if tid == 0 {
@@ -683,6 +690,10 @@ impl TypeCheckIc {
                     Err(_) => {}
                 }
             }
+        }
+        let idx = 4 + (self.pos_evict_cursor.fetch_add(1, Ordering::Relaxed) as usize & 3);
+        if let Some(slot) = self.pos_tids.get(idx) {
+            slot.store(tid, Ordering::Release);
         }
     }
 
@@ -705,7 +716,8 @@ impl TypeCheckIc {
         false
     }
 
-    /// Records a verified negative concrete `type_id` into the first free `neg_tids` slot.
+    /// Records a verified negative concrete `type_id` into the first free `neg_tids` slot, or
+    /// rotates into slots `4..TYPE_CHECK_NEG_CACHE_LEN` once full.
     #[inline]
     pub fn record_negative_tid(&self, tid: u32) {
         if tid == 0 {
@@ -723,6 +735,10 @@ impl TypeCheckIc {
                     Err(_) => {}
                 }
             }
+        }
+        let idx = 4 + (self.neg_evict_cursor.fetch_add(1, Ordering::Relaxed) as usize & 3);
+        if let Some(slot) = self.neg_tids.get(idx) {
+            slot.store(tid, Ordering::Release);
         }
     }
 }
@@ -2608,7 +2624,9 @@ pub mod symbols {
     pub const UNSAFE_GET_LONG_FAST: &str = "jit_fast_unsafe_get_long";
     pub const UNSAFE_GET_INT_FAST: &str = "jit_fast_unsafe_get_int";
     pub const UNSAFE_GET_REF_FAST: &str = "jit_fast_unsafe_get_ref";
+    pub const UNSAFE_PUT_REF_FAST: &str = "jit_fast_unsafe_put_ref";
     pub const UNSAFE_CAS_INT_FAST: &str = "jit_fast_unsafe_cas_int";
+    pub const UNSAFE_CAS_LONG_FAST: &str = "jit_fast_unsafe_cas_long";
     pub const UNSAFE_CAS_REF_FAST: &str = "jit_fast_unsafe_cas_ref";
     pub const REF_GET0_FAST: &str = "jit_fast_ref_get0";
     pub const REF_REFERS_TO0_FAST: &str = "jit_fast_ref_refers_to0";
@@ -2617,6 +2635,96 @@ pub mod symbols {
     pub const DREM: &str = "__ristretto_drem";
     pub const SIN: &str = "__ristretto_sin";
     pub const COS: &str = "__ristretto_cos";
+}
+
+/// Return narrowing applied by a native Cranelift-compiled `MhPlan`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FastMhReturnNarrow {
+    None,
+    Boolean,
+    Byte,
+    Char,
+    Short,
+}
+
+/// Lowered IR operation for native Cranelift compilation of a frozen `ConstantCallSite` `MhPlan`.
+#[derive(Clone, Debug)]
+pub enum FastMhOp {
+    /// Load a compile-time 64-bit constant bit pattern (primitive or retained object header).
+    ConstBits { dst: u8, bits: u64 },
+    /// Copy register `src` into `dst`.
+    Copy {
+        dst: u8,
+        src: u8,
+        dst_is_object: bool,
+    },
+    /// Verify `regs[obj_reg] != 0`, jumping to `fallback_blk` if `can_fallback` or throwing NPE.
+    CheckNull { obj_reg: u8, can_fallback: bool },
+    /// Evaluate `obj != null && header.type_id == exact_type_id` for a `final` non-array class.
+    InstanceOfFinal {
+        dst: u8,
+        obj_reg: u8,
+        exact_type_id: u32,
+    },
+    /// Verify `obj == null || header.type_id == exact_type_id` for a `final` non-array class,
+    /// jumping to `fallback_blk` on mismatch (only emitted before any side-effecting op).
+    CheckCastFinal { obj_reg: u8, exact_type_id: u32 },
+    /// Read a flat instance field with optional null and exact `type_id` guard.
+    GetInstanceField {
+        dst: u8,
+        dst_is_object: bool,
+        obj_reg: u8,
+        expected_type_id: u32,
+        byte_offset: u32,
+        kind: FastFieldKind,
+        is_volatile: bool,
+        skip_null_and_type_check: bool,
+    },
+    /// Read an already-initialized static field cell directly.
+    GetStaticField {
+        dst: u8,
+        dst_is_object: bool,
+        cell_ptr: usize,
+        kind: FastFieldKind,
+        is_volatile: bool,
+    },
+    /// Inline `ObjectMethods.hashCombiner(II)I` (`31 * a + b`).
+    HashCombine { dst: u8, a: u8, b: u8 },
+    /// Inline `ObjectMethods.eq` for `int`/`short`/`byte`/`char`/`boolean` (`(a as i32) == (b as i32)`).
+    EqI32 { dst: u8, a: u8, b: u8 },
+    /// Inline `ObjectMethods.eq` for `long` / `Object` reference identity (`a == b`).
+    EqI64 { dst: u8, a: u8, b: u8 },
+    /// Inline `Boolean.hashCode(Z)I` (`(src & 1) != 0 ? 1231 : 1237`).
+    BoolHashCode { dst: u8, src: u8 },
+    /// Inline `Long.hashCode(J)I` (`(int)(src ^ (src >>> 32))`).
+    LongHashCode { dst: u8, src: u8 },
+    /// Direct native `call_indirect` into a pre-compiled `FastFunction`.
+    CallFast {
+        dst: Option<u8>,
+        dst_is_object: bool,
+        fn_ptr: usize,
+        args: Box<[u8]>,
+        receiver_null_check: bool,
+        can_fallback_npe: bool,
+    },
+    /// Branch to `target_pc` if `(regs[cond_reg] as i32) == 0`.
+    BranchIfZero { cond_reg: u8, target_pc: u16 },
+    /// Unconditional jump to `target_pc`.
+    Jump { target_pc: u16 },
+}
+
+/// Complete specification for compiling a frozen `ConstantCallSite` `MhPlan` directly to native
+/// Cranelift machine code without crossing `jit_fast_call_sync_intrinsic`.
+#[derive(Clone, Debug)]
+pub struct FastMhPlanSpec {
+    pub num_regs: usize,
+    pub arg_kinds: Vec<FastValueKind>,
+    pub return_kind: FastValueKind,
+    pub ops: Vec<FastMhOp>,
+    pub result_reg: Option<u8>,
+    pub ret_narrow: FastMhReturnNarrow,
+    pub type_id_offset: u32,
+    pub fallback_desc_ptr: usize,
 }
 
 /// Host-side dynamic WebAssembly module compiler backing `ristretto:jit/compiler` on `wasm32`.

@@ -632,7 +632,9 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                         };
                         if let Some(site_mt_id) = site_mt_id {
                             let mh_id = mh_gc.identity().to_i64().cast_unsigned();
-                            if compiler.lookup_mh_plan(mh_id).is_none() {
+                            if compiler.lookup_mh_plan(mh_id).is_none()
+                                && compiler.mark_mh_seen(mh_id)
+                            {
                                 let mh_type_id = mh_val
                                     .as_object_ref()
                                     .ok()
@@ -1135,8 +1137,8 @@ async fn try_resolve_varhandle_fast_entry(
         {
             return None;
         }
-        // Preserve JDK's plain array assignment check order (`Array` + `Set` uses async path).
-        if mode_ordinal == 1 && cname.ends_with("$Array") {
+        // Preserve JDK's reference-array `ArrayStoreException` check order on `VarHandleReferences$Array.set`.
+        if mode_ordinal == 1 && cname == "java/lang/invoke/VarHandleReferences$Array" {
             return None;
         }
         let is_exact = vh_ref.value("exact").ok()?.as_bool().ok()?;

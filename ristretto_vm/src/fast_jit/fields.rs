@@ -522,28 +522,37 @@ pub(super) extern "C" fn jit_fast_checkcast_slow(
     ic_ptr: *const TypeCheckIc,
     ic_table_ptr: *const FastIcTable,
 ) {
+    let header = obj as usize as *mut ObjectHeader;
+    if header.is_null() {
+        return;
+    }
+    let profile_start = crate::perf_profile::is_enabled().then(std::time::Instant::now);
+    // SAFETY: JIT passes the live `FastJitContext` pinned on the stack of `execute_fast`,
+    // `ic_ptr` is a pinned `TypeCheckIc` in `FastIcTable`, and `header` is rooted.
+    let (_, vm_ctx) = unsafe { ctx_and_vm(ctx) };
+    let ic = unsafe { &*ic_ptr };
+    let obj_tid = unsafe { (&*header).type_id };
+
+    // Lock-free, zero-`catch_unwind`, zero-async fast path when `TypeCheckIc` is already resolved.
+    if unsafe { try_type_check_ic_sync(vm_ctx.gc, ic, header, obj_tid) } == Some(true) {
+        if obj_tid != 0 && obj_tid != ic.target_type_id.load(Ordering::Relaxed) {
+            ic.record_positive_tid(obj_tid);
+        }
+        if let Some(started) = profile_start {
+            let ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            crate::perf_profile::record_ffi_helper("jit_fast_checkcast_slow", ns);
+        }
+        return;
+    }
+
     guard_ffi(
         ctx,
         "jit_fast_checkcast_slow",
         std::panic::AssertUnwindSafe(|| {
             // SAFETY: JIT passes the live `FastJitContext` pinned on the stack of `execute_fast`.
             let (jit_ctx, vm_ctx) = unsafe { ctx_and_vm(ctx) };
-            let header = obj as usize as *mut ObjectHeader;
-            if header.is_null() {
-                return;
-            }
             // SAFETY: `ic_ptr` points to a pinned `TypeCheckIc` owned by the compiled function's IC table.
             let ic = unsafe { &*ic_ptr };
-            // SAFETY: `header` is non-null and rooted by the caller's `FastShadowFrame`.
-            let obj_tid = unsafe { (&*header).type_id };
-
-            // Zero-async fast path when `TypeCheckIc` has already resolved `target_class_ptr`.
-            if unsafe { try_type_check_ic_sync(vm_ctx.gc, ic, header, obj_tid) } == Some(true) {
-                if obj_tid != 0 && obj_tid != ic.target_type_id.load(Ordering::Relaxed) {
-                    ic.record_positive_tid(obj_tid);
-                }
-                return;
-            }
 
             let gc = vm_ctx.gc.clone();
             let Some(obj_rooted) = GcObject::from_heap_ref_rooted(&gc, HeapRef(header)) else {
@@ -607,40 +616,54 @@ pub(super) extern "C" fn jit_fast_instanceof_slow(
     ic_ptr: *const TypeCheckIc,
     ic_table_ptr: *const FastIcTable,
 ) -> i32 {
+    let header = obj as usize as *mut ObjectHeader;
+    if header.is_null() {
+        return 0;
+    }
+    let profile_start = crate::perf_profile::is_enabled().then(std::time::Instant::now);
+    // SAFETY: JIT passes the live `FastJitContext` pinned on the stack of `execute_fast`,
+    // `ic_ptr` is a pinned `TypeCheckIc` in `FastIcTable`, and `header` is rooted.
+    let (_, vm_ctx) = unsafe { ctx_and_vm(ctx) };
+    let ic = unsafe { &*ic_ptr };
+    let obj_tid = unsafe { (&*header).type_id };
+
+    // Lock-free, zero-`catch_unwind`, zero-async fast paths when `TypeCheckIc` is already resolved:
+    // 1. Check negative `type_id` cache (~5 ns).
+    // 2. Run synchronous hierarchy check against `target_class_ptr` and populate `pos_tids`/`neg_tids`.
+    if ic.state.load(Ordering::Acquire) != TypeCheckIc::UNRESOLVED {
+        if ic.has_negative_tid(obj_tid) {
+            if let Some(started) = profile_start {
+                let ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                crate::perf_profile::record_ffi_helper("jit_fast_instanceof_slow", ns);
+            }
+            return 0;
+        }
+        if let Some(ok) = unsafe { try_type_check_ic_sync(vm_ctx.gc, ic, header, obj_tid) } {
+            let res = if ok {
+                if obj_tid != 0 && obj_tid != ic.target_type_id.load(Ordering::Relaxed) {
+                    ic.record_positive_tid(obj_tid);
+                }
+                1
+            } else {
+                ic.record_negative_tid(obj_tid);
+                0
+            };
+            if let Some(started) = profile_start {
+                let ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                crate::perf_profile::record_ffi_helper("jit_fast_instanceof_slow", ns);
+            }
+            return res;
+        }
+    }
+
     guard_ffi(
         ctx,
         "jit_fast_instanceof_slow",
         std::panic::AssertUnwindSafe(|| {
             // SAFETY: JIT passes the live `FastJitContext` pinned on the stack of `execute_fast`.
             let (jit_ctx, vm_ctx) = unsafe { ctx_and_vm(ctx) };
-            let header = obj as usize as *mut ObjectHeader;
-            if header.is_null() {
-                return 0;
-            }
             // SAFETY: `ic_ptr` points to a pinned `TypeCheckIc` owned by the compiled function's IC table.
             let ic = unsafe { &*ic_ptr };
-            // SAFETY: `header` is non-null and rooted by the caller's `FastShadowFrame`.
-            let obj_tid = unsafe { (&*header).type_id };
-
-            // Zero-async fast paths when `TypeCheckIc` is already resolved:
-            // 1. Check inline negative `type_id` cache (~5 ns).
-            // 2. Run synchronous hierarchy check against `target_class_ptr` and populate `pos_tids`/`neg_tids`.
-            if ic.state.load(Ordering::Acquire) != TypeCheckIc::UNRESOLVED {
-                if ic.has_negative_tid(obj_tid) {
-                    return 0;
-                }
-                if let Some(ok) = unsafe { try_type_check_ic_sync(vm_ctx.gc, ic, header, obj_tid) }
-                {
-                    if ok {
-                        if obj_tid != 0 && obj_tid != ic.target_type_id.load(Ordering::Relaxed) {
-                            ic.record_positive_tid(obj_tid);
-                        }
-                        return 1;
-                    }
-                    ic.record_negative_tid(obj_tid);
-                    return 0;
-                }
-            }
 
             let gc = vm_ctx.gc.clone();
             let Some(obj_rooted) = GcObject::from_heap_ref_rooted(&gc, HeapRef(header)) else {

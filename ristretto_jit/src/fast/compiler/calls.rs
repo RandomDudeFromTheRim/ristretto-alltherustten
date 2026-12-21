@@ -1428,6 +1428,30 @@ pub(super) fn emit_invoke(
                 emit.emit_pending_exception_check(builder, bci);
                 return stack.push_object(builder, res);
             }
+            KnownIntrinsic::UnsafePutRef(order) => {
+                let val = stack.pop_object(builder)?;
+                let offset = stack.pop_long(builder)?;
+                let base = stack.pop_object(builder)?;
+                let recv = stack.pop_object(builder)?;
+                let mut refs = stack_live_refs(stack);
+                refs.push(base);
+                refs.push(val);
+                emit.emit_null_check(builder, locals, &refs, recv, bci)?;
+                let base_refs = stack_live_refs(stack);
+                let leaf_prev =
+                    emit.shadow
+                        .spill_and_link(builder, locals, &base_refs, &[base, val], bci)?;
+                let bci_val = builder.ins().iconst(types::I32, bci as i64);
+                let ord_val = builder.ins().iconst(types::I32, i64::from(order));
+                builder.ins().call(
+                    emit.helpers.unsafe_put_ref_fast,
+                    &[emit.ctx_ptr, bci_val, base, offset, val, ord_val],
+                );
+                emit.shadow.unlink_if_leaf(builder, leaf_prev);
+                emit.emit_pending_exception_check(builder, bci);
+                emit.barrier_elision.on_safepoint_or_call();
+                return Ok(());
+            }
             KnownIntrinsic::UnsafeCasInt => {
                 let new_val = stack.pop_int(builder)?;
                 let expected = stack.pop_int(builder)?;
@@ -1444,6 +1468,29 @@ pub(super) fn emit_invoke(
                 let bci_val = builder.ins().iconst(types::I32, bci as i64);
                 let call = builder.ins().call(
                     emit.helpers.unsafe_cas_int_fast,
+                    &[emit.ctx_ptr, bci_val, base, offset, expected, new_val],
+                );
+                let res = builder.inst_results(call)[0];
+                emit.shadow.unlink_if_leaf(builder, leaf_prev);
+                emit.emit_pending_exception_check(builder, bci);
+                return stack.push_int(builder, res);
+            }
+            KnownIntrinsic::UnsafeCasLong => {
+                let new_val = stack.pop_long(builder)?;
+                let expected = stack.pop_long(builder)?;
+                let offset = stack.pop_long(builder)?;
+                let base = stack.pop_object(builder)?;
+                let recv = stack.pop_object(builder)?;
+                let mut refs = stack_live_refs(stack);
+                refs.push(base);
+                emit.emit_null_check(builder, locals, &refs, recv, bci)?;
+                let base_refs = stack_live_refs(stack);
+                let leaf_prev =
+                    emit.shadow
+                        .spill_and_link(builder, locals, &base_refs, &[base], bci)?;
+                let bci_val = builder.ins().iconst(types::I32, bci as i64);
+                let call = builder.ins().call(
+                    emit.helpers.unsafe_cas_long_fast,
                     &[emit.ctx_ptr, bci_val, base, offset, expected, new_val],
                 );
                 let res = builder.inst_results(call)[0];

@@ -26,9 +26,9 @@ use crate::control_flow_graph::{self, InstructionControlFlow, StackType};
 #[cfg(target_family = "wasm")]
 use crate::fast::abi::symbols;
 use crate::fast::abi::{
-    AbiLayout, DeoptSite, FastFieldKind, FastFunction, FastIcTable, FastJitContext,
-    FastShadowFrame, FastValueKind, FlatHeapAbi, InlineFrameEntry, MAX_FAST_CALL_DEPTH,
-    MAX_REG_ARGS,
+    AbiLayout, DeoptSite, FastFieldKind, FastFunction, FastIcTable, FastJitContext, FastMhOp,
+    FastMhPlanSpec, FastMhReturnNarrow, FastShadowFrame, FastValueKind, FlatHeapAbi,
+    InlineFrameEntry, MAX_FAST_CALL_DEPTH, MAX_REG_ARGS,
 };
 use crate::fast::arena::HelperDecls;
 #[cfg(not(target_family = "wasm"))]
@@ -1101,7 +1101,9 @@ fn precount_method(
                                 | super::KnownIntrinsic::UnsafeGetLong(_)
                                 | super::KnownIntrinsic::UnsafeGetInt(_)
                                 | super::KnownIntrinsic::UnsafeGetRef(_)
+                                | super::KnownIntrinsic::UnsafePutRef(_)
                                 | super::KnownIntrinsic::UnsafeCasInt
+                                | super::KnownIntrinsic::UnsafeCasLong
                                 | super::KnownIntrinsic::UnsafeCasRef
                                 | super::KnownIntrinsic::ReferenceGet0
                                 | super::KnownIntrinsic::ReferenceRefersTo0
@@ -1116,6 +1118,7 @@ fn precount_method(
                                 intr,
                                 super::KnownIntrinsic::SystemArraycopy
                                     | super::KnownIntrinsic::ClassIsInstance
+                                    | super::KnownIntrinsic::UnsafePutRef(_)
                                     | super::KnownIntrinsic::ReferenceRefersTo0
                             ) {
                                 // Root 2 reference args on the shadow frame.
@@ -1129,6 +1132,7 @@ fn precount_method(
                                     | super::KnownIntrinsic::UnsafeGetInt(_)
                                     | super::KnownIntrinsic::UnsafeGetRef(_)
                                     | super::KnownIntrinsic::UnsafeCasInt
+                                    | super::KnownIntrinsic::UnsafeCasLong
                                     | super::KnownIntrinsic::ReferenceGet0
                             ) {
                                 self_max_call_args = self_max_call_args.max(1);
@@ -2270,6 +2274,73 @@ impl FastCompiler {
         ))
     }
 
+    /// Compiles a frozen `ConstantCallSite` `MhPlan` directly into native Cranelift machine code,
+    /// eliminating the `jit_fast_call_sync_intrinsic` FFI boundary and Rust `MhOp` interpreter
+    /// loop for Java 21 `record` (`hashCode`/`equals`/`toString`), `StringConcatFactory`, and
+    /// `MethodHandles` combinators.
+    ///
+    /// # Errors
+    /// Returns an error if Cranelift IR verification, compilation, or arena publishing fails.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn compile_mh_plan_native(
+        &self,
+        spec: &FastMhPlanSpec,
+        owner: Arc<dyn Any + Send + Sync>,
+        helper_symbols: &[(&str, *const u8)],
+    ) -> Result<FastFunction> {
+        let arena = self.get_or_init_arena(helper_symbols)?;
+        let target_isa = self.target_isa.as_ref();
+        let (signature, mut module_ctx) = build_mh_plan_native_ir(
+            CompileTarget::Native(target_isa),
+            arena.helper_decls(),
+            spec,
+        )?;
+        let mut ctrl_plane = codegen::control::ControlPlane::default();
+        let (alignment, code_bytes) = {
+            let compiled = module_ctx
+                .compile(target_isa, &mut ctrl_plane)
+                .map_err(|error| {
+                    InternalError(format!(
+                        "fast JIT native MhPlan compilation failed: {error:?}"
+                    ))
+                })?;
+            (
+                u64::from(compiled.buffer.min_alignment),
+                compiled.code_buffer().len(),
+            )
+        };
+        let compiled_code = module_ctx
+            .compiled_code()
+            .ok_or_else(|| InternalError("missing compiled native MhPlan code buffer".to_owned()))?;
+        let code = arena.publish_compiled_function(
+            &signature,
+            &module_ctx.func,
+            alignment,
+            compiled_code.code_buffer(),
+            compiled_code.buffer.relocs(),
+        )?;
+        let ic_table = Arc::new(FastIcTable::with_extended(
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            Vec::new(),
+        ));
+        ic_table.retain_owner(owner);
+        Ok(FastFunction::new(
+            code,
+            code_bytes,
+            spec.arg_kinds.clone(),
+            spec.return_kind,
+            ic_table,
+            arena,
+        ))
+    }
+
     /// Compiles a generic fast-JIT trampoline for any synchronous (or `FastSync`) VM intrinsic
     /// into a live WebAssembly [`FastFunction`].
     ///
@@ -2380,6 +2451,26 @@ impl FastCompiler {
             ic_table,
             Arc::clone(&self.wasm_host),
         ))
+    }
+
+    /// Wasm fallback for `compile_mh_plan_native` (delegates to the generic sync-intrinsic trampoline).
+    ///
+    /// # Errors
+    /// Returns an error if trampoline compilation fails.
+    #[cfg(target_family = "wasm")]
+    pub fn compile_mh_plan_native(
+        &self,
+        spec: &FastMhPlanSpec,
+        owner: Arc<dyn Any + Send + Sync>,
+        helper_symbols: &[(&str, *const u8)],
+    ) -> Result<FastFunction> {
+        self.compile_sync_intrinsic_trampoline(
+            spec.arg_kinds.clone(),
+            spec.return_kind,
+            spec.fallback_desc_ptr,
+            owner,
+            helper_symbols,
+        )
     }
 }
 
@@ -2579,6 +2670,762 @@ fn build_sync_intrinsic_trampoline_ir(
     {
         return Err(InternalError(format!(
             "fast JIT sync-intrinsic trampoline IR verification failed: {errors}"
+        )));
+    }
+    Ok((signature, module_ctx))
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[expect(
+    clippy::too_many_lines,
+    reason = "self-contained Cranelift IR builder for native MhPlan execution"
+)]
+fn build_mh_plan_native_ir(
+    target: CompileTarget<'_>,
+    helper_decls: &HelperDecls,
+    spec: &FastMhPlanSpec,
+) -> Result<(Signature, codegen::Context)> {
+    let ptr_type = target.pointer_type();
+    let call_conv = target.default_call_conv();
+    let abi = AbiLayout::for_ptr_type(ptr_type);
+    let arity = spec.arg_kinds.len();
+
+    let mut signature = Signature::new(call_conv);
+    signature.params.push(AbiParam::new(ptr_type));
+    if arity <= MAX_REG_ARGS {
+        for _ in 0..arity {
+            signature.params.push(AbiParam::new(types::I64));
+        }
+    } else {
+        signature.params.push(AbiParam::new(ptr_type));
+    }
+    signature.returns.push(AbiParam::new(types::I64));
+
+    let mut module_ctx = codegen::Context::new();
+    module_ctx.func.signature = signature.clone();
+    module_ctx.func.name = UserFuncName::default();
+
+    // Determine whether this plan has any `CallFast` ops and which non-param registers hold
+    // runtime-produced heap references that must be rooted in a `FastShadowFrame` across calls.
+    let has_calls = spec
+        .ops
+        .iter()
+        .any(|op| matches!(op, FastMhOp::CallFast { .. }));
+    let mut tracked_obj_regs: Vec<usize> = Vec::new();
+    if has_calls {
+        let mut seen = vec![false; spec.num_regs];
+        for op in &spec.ops {
+            let dst = match *op {
+                FastMhOp::GetInstanceField {
+                    dst,
+                    dst_is_object: true,
+                    ..
+                }
+                | FastMhOp::GetStaticField {
+                    dst,
+                    dst_is_object: true,
+                    ..
+                }
+                | FastMhOp::Copy {
+                    dst,
+                    dst_is_object: true,
+                    ..
+                }
+                | FastMhOp::CallFast {
+                    dst: Some(dst),
+                    dst_is_object: true,
+                    ..
+                } => Some(usize::from(dst)),
+                _ => None,
+            };
+            if let Some(r) = dst
+                && r >= arity
+                && r < spec.num_regs
+                && !seen[r]
+            {
+                seen[r] = true;
+                tracked_obj_regs.push(r);
+            }
+        }
+    }
+
+    {
+        let mut fb_ctx = FunctionBuilderContext::new();
+        let mut builder = FunctionBuilder::new(&mut module_ctx.func, &mut fb_ctx);
+        let call_sync_intrinsic = helper_decls.import_call_sync_intrinsic(builder.func);
+        let throw_npe = helper_decls.import_throw_npe(builder.func);
+
+        let entry = builder.create_block();
+        builder.append_block_params_for_function_params(entry);
+        builder.switch_to_block(entry);
+
+        let entry_params: Vec<Value> = builder.block_params(entry).to_vec();
+        let ctx_ptr = entry_params[0];
+
+        let mut vars = Vec::with_capacity(spec.num_regs);
+        let zero64 = builder.ins().iconst(types::I64, 0);
+        for i in 0..spec.num_regs {
+            let v = builder.declare_var(types::I64);
+            let init = if i < arity {
+                if arity <= MAX_REG_ARGS {
+                    entry_params[i + 1]
+                } else {
+                    builder.ins().load(
+                        types::I64,
+                        MemFlagsData::trusted(),
+                        entry_params[1],
+                        (i * 8) as i32,
+                    )
+                }
+            } else {
+                zero64
+            };
+            builder.def_var(v, init);
+            vars.push(v);
+        }
+
+        // Link a compact `FastShadowFrame` (class_ptr = 0, method_ptr = 0) ONLY if this plan
+        // performs `CallFast` AND holds runtime-produced object registers across calls.
+        let shadow_state: Option<(StackSlot, Value)> = if has_calls && !tracked_obj_regs.is_empty() {
+            let obj_slots = builder.create_sized_stack_slot(StackSlotData::new(
+                StackSlotKind::ExplicitSlot,
+                (tracked_obj_regs.len() * 8) as u32,
+                3,
+            ));
+            for idx in 0..tracked_obj_regs.len() {
+                builder
+                    .ins()
+                    .stack_store(ptr_type, zero64, obj_slots, (idx * 8) as i32);
+            }
+            let sf_slot = builder.create_sized_stack_slot(StackSlotData::new(
+                StackSlotKind::ExplicitSlot,
+                abi.sf_size as u32,
+                3,
+            ));
+            let prev_sf = builder.ins().load(
+                ptr_type,
+                MemFlagsData::trusted(),
+                ctx_ptr,
+                abi.ctx_shadow_frame_top,
+            );
+            let count_val = builder
+                .ins()
+                .iconst(ptr_type, tracked_obj_regs.len() as i64);
+            let slots_addr = builder.ins().stack_addr(ptr_type, obj_slots, 0);
+            let zero_ptr = builder.ins().iconst(ptr_type, 0);
+            let zero32 = builder.ins().iconst(types::I32, 0);
+            builder
+                .ins()
+                .stack_store(ptr_type, prev_sf, sf_slot, abi.sf_prev);
+            builder
+                .ins()
+                .stack_store(ptr_type, count_val, sf_slot, abi.sf_count);
+            builder
+                .ins()
+                .stack_store(ptr_type, slots_addr, sf_slot, abi.sf_slots);
+            builder
+                .ins()
+                .stack_store(ptr_type, zero_ptr, sf_slot, abi.sf_class_ptr);
+            builder
+                .ins()
+                .stack_store(ptr_type, zero_ptr, sf_slot, abi.sf_method_ptr);
+            builder
+                .ins()
+                .stack_store(ptr_type, zero_ptr, sf_slot, abi.sf_ic_table_ptr);
+            builder
+                .ins()
+                .stack_store(ptr_type, zero32, sf_slot, abi.sf_current_bci);
+            builder
+                .ins()
+                .stack_store(ptr_type, zero32, sf_slot, abi.sf_inline_frame_id);
+            let sf_addr = builder.ins().stack_addr(ptr_type, sf_slot, 0);
+            builder.ins().store(
+                MemFlagsData::trusted(),
+                sf_addr,
+                ctx_ptr,
+                abi.ctx_shadow_frame_top,
+            );
+            Some((obj_slots, prev_sf))
+        } else {
+            None
+        };
+
+        let epilogue_blk = builder.create_block();
+        let fallback_blk = builder.create_block();
+        let npe_blk = builder.create_block();
+        let exc_ret_blk = builder.create_block();
+        builder.set_cold_block(fallback_blk);
+        builder.set_cold_block(npe_blk);
+        builder.set_cold_block(exc_ret_blk);
+
+        // Pre-create blocks for all forward branch targets.
+        let ops_len = spec.ops.len();
+        let mut pc_blocks: Vec<Option<Block>> = vec![None; ops_len + 1];
+        pc_blocks[ops_len] = Some(epilogue_blk);
+        for op in &spec.ops {
+            let target = match *op {
+                FastMhOp::BranchIfZero { target_pc, .. } | FastMhOp::Jump { target_pc } => {
+                    Some(usize::from(target_pc))
+                }
+                _ => None,
+            };
+            if let Some(t) = target {
+                if t > ops_len {
+                    return Err(InternalError(format!(
+                        "native MhPlan target_pc {t} out of bounds ({ops_len})"
+                    )));
+                }
+                if pc_blocks[t].is_none() {
+                    pc_blocks[t] = Some(builder.create_block());
+                }
+            }
+        }
+
+        let mut used_fallback = false;
+        let mut used_npe = false;
+        let mut used_exc_ret = false;
+        let mut sig_cache: AHashMap<usize, codegen::ir::SigRef> = AHashMap::default();
+        let mut terminated = false;
+
+        for (pc, op) in spec.ops.iter().enumerate() {
+            if let Some(blk) = pc_blocks[pc] {
+                if !terminated {
+                    builder.ins().jump(blk, &[]);
+                }
+                builder.switch_to_block(blk);
+                terminated = false;
+            } else if terminated {
+                continue;
+            }
+
+            match op {
+                FastMhOp::ConstBits { dst, bits } => {
+                    let v = builder.ins().iconst(types::I64, *bits as i64);
+                    builder.def_var(vars[usize::from(*dst)], v);
+                }
+                FastMhOp::Copy { dst, src, .. } => {
+                    let v = builder.use_var(vars[usize::from(*src)]);
+                    builder.def_var(vars[usize::from(*dst)], v);
+                }
+                FastMhOp::CheckNull {
+                    obj_reg,
+                    can_fallback,
+                } => {
+                    let obj = builder.use_var(vars[usize::from(*obj_reg)]);
+                    let cont = builder.create_block();
+                    let fail_blk = if *can_fallback {
+                        used_fallback = true;
+                        fallback_blk
+                    } else {
+                        used_npe = true;
+                        npe_blk
+                    };
+                    builder.ins().brif(obj, cont, &[], fail_blk, &[]);
+                    builder.switch_to_block(cont);
+                }
+                FastMhOp::InstanceOfFinal {
+                    dst,
+                    obj_reg,
+                    exact_type_id,
+                } => {
+                    let obj = builder.use_var(vars[usize::from(*obj_reg)]);
+                    let non_null_blk = builder.create_block();
+                    let merge_blk = builder.create_block();
+                    builder.append_block_param(merge_blk, types::I64);
+                    let zero = builder.ins().iconst(types::I64, 0);
+                    builder.ins().brif(
+                        obj,
+                        non_null_blk,
+                        &[],
+                        merge_blk,
+                        &[BlockArg::Value(zero)],
+                    );
+                    builder.switch_to_block(non_null_blk);
+                    let obj_ptr = i64_to_ptr(&mut builder, ptr_type, obj);
+                    let tid = builder.ins().load(
+                        types::I32,
+                        MemFlagsData::trusted().with_readonly(true),
+                        obj_ptr,
+                        spec.type_id_offset as i32,
+                    );
+                    let eq =
+                        builder
+                            .ins()
+                            .icmp_imm_s(IntCC::Equal, tid, i64::from(*exact_type_id));
+                    let eq64 = builder.ins().uextend(types::I64, eq);
+                    builder
+                        .ins()
+                        .jump(merge_blk, &[BlockArg::Value(eq64)]);
+                    builder.switch_to_block(merge_blk);
+                    let res = builder.block_params(merge_blk)[0];
+                    builder.def_var(vars[usize::from(*dst)], res);
+                }
+                FastMhOp::CheckCastFinal {
+                    obj_reg,
+                    exact_type_id,
+                } => {
+                    let obj = builder.use_var(vars[usize::from(*obj_reg)]);
+                    let non_null_blk = builder.create_block();
+                    let cont_blk = builder.create_block();
+                    builder.ins().brif(obj, non_null_blk, &[], cont_blk, &[]);
+                    builder.switch_to_block(non_null_blk);
+                    let obj_ptr = i64_to_ptr(&mut builder, ptr_type, obj);
+                    let tid = builder.ins().load(
+                        types::I32,
+                        MemFlagsData::trusted().with_readonly(true),
+                        obj_ptr,
+                        spec.type_id_offset as i32,
+                    );
+                    let eq =
+                        builder
+                            .ins()
+                            .icmp_imm_s(IntCC::Equal, tid, i64::from(*exact_type_id));
+                    used_fallback = true;
+                    builder.ins().brif(eq, cont_blk, &[], fallback_blk, &[]);
+                    builder.switch_to_block(cont_blk);
+                }
+                FastMhOp::GetInstanceField {
+                    dst,
+                    obj_reg,
+                    expected_type_id,
+                    byte_offset,
+                    kind,
+                    is_volatile,
+                    skip_null_and_type_check,
+                    ..
+                } => {
+                    let obj = builder.use_var(vars[usize::from(*obj_reg)]);
+                    let obj_ptr = if *skip_null_and_type_check {
+                        i64_to_ptr(&mut builder, ptr_type, obj)
+                    } else {
+                        let non_null_blk = builder.create_block();
+                        let ok_blk = builder.create_block();
+                        used_fallback = true;
+                        builder.ins().brif(obj, non_null_blk, &[], fallback_blk, &[]);
+                        builder.switch_to_block(non_null_blk);
+                        let p = i64_to_ptr(&mut builder, ptr_type, obj);
+                        let tid = builder.ins().load(
+                            types::I32,
+                            MemFlagsData::trusted().with_readonly(true),
+                            p,
+                            spec.type_id_offset as i32,
+                        );
+                        let eq = builder.ins().icmp_imm_s(
+                            IntCC::Equal,
+                            tid,
+                            i64::from(*expected_type_id),
+                        );
+                        builder.ins().brif(eq, ok_blk, &[], fallback_blk, &[]);
+                        builder.switch_to_block(ok_blk);
+                        p
+                    };
+                    let val = if *is_volatile || matches!(kind, FastFieldKind::Reference) {
+                        let addr = builder.ins().iadd_imm_s(obj_ptr, i64::from(*byte_offset));
+                        match kind {
+                            FastFieldKind::Boolean | FastFieldKind::Byte => {
+                                let b = builder.ins().atomic_load(
+                                    types::I8,
+                                    MemFlagsData::trusted(),
+                                    addr,
+                                );
+                                builder.ins().sextend(types::I64, b)
+                            }
+                            FastFieldKind::Char => {
+                                let c = builder.ins().atomic_load(
+                                    types::I16,
+                                    MemFlagsData::trusted(),
+                                    addr,
+                                );
+                                builder.ins().uextend(types::I64, c)
+                            }
+                            FastFieldKind::Short => {
+                                let s = builder.ins().atomic_load(
+                                    types::I16,
+                                    MemFlagsData::trusted(),
+                                    addr,
+                                );
+                                builder.ins().sextend(types::I64, s)
+                            }
+                            FastFieldKind::Int => {
+                                let i = builder.ins().atomic_load(
+                                    types::I32,
+                                    MemFlagsData::trusted(),
+                                    addr,
+                                );
+                                builder.ins().sextend(types::I64, i)
+                            }
+                            FastFieldKind::Float => {
+                                let f = builder.ins().atomic_load(
+                                    types::I32,
+                                    MemFlagsData::trusted(),
+                                    addr,
+                                );
+                                builder.ins().uextend(types::I64, f)
+                            }
+                            FastFieldKind::Long
+                            | FastFieldKind::Double
+                            | FastFieldKind::Reference => builder.ins().atomic_load(
+                                types::I64,
+                                MemFlagsData::trusted(),
+                                addr,
+                            ),
+                        }
+                    } else {
+                        let off = *byte_offset as i32;
+                        match kind {
+                            FastFieldKind::Boolean | FastFieldKind::Byte => builder.ins().sload8(
+                                types::I64,
+                                MemFlagsData::trusted(),
+                                obj_ptr,
+                                off,
+                            ),
+                            FastFieldKind::Char => builder.ins().uload16(
+                                types::I64,
+                                MemFlagsData::trusted(),
+                                obj_ptr,
+                                off,
+                            ),
+                            FastFieldKind::Short => builder.ins().sload16(
+                                types::I64,
+                                MemFlagsData::trusted(),
+                                obj_ptr,
+                                off,
+                            ),
+                            FastFieldKind::Int => builder.ins().sload32(
+                                MemFlagsData::trusted(),
+                                obj_ptr,
+                                off,
+                            ),
+                            FastFieldKind::Float => builder.ins().uload32(
+                                MemFlagsData::trusted(),
+                                obj_ptr,
+                                off,
+                            ),
+                            FastFieldKind::Long | FastFieldKind::Double => builder.ins().load(
+                                types::I64,
+                                MemFlagsData::trusted(),
+                                obj_ptr,
+                                off,
+                            ),
+                            FastFieldKind::Reference => unreachable!(),
+                        }
+                    };
+                    builder.def_var(vars[usize::from(*dst)], val);
+                }
+                FastMhOp::GetStaticField {
+                    dst,
+                    cell_ptr,
+                    kind,
+                    is_volatile,
+                    ..
+                } => {
+                    let cell = builder.ins().iconst(ptr_type, *cell_ptr as i64);
+                    let raw = if *is_volatile || matches!(kind, FastFieldKind::Reference) {
+                        builder
+                            .ins()
+                            .atomic_load(types::I64, MemFlagsData::trusted(), cell)
+                    } else {
+                        builder
+                            .ins()
+                            .load(types::I64, MemFlagsData::trusted(), cell, 0)
+                    };
+                    let val = match kind {
+                        FastFieldKind::Boolean
+                        | FastFieldKind::Byte
+                        | FastFieldKind::Char
+                        | FastFieldKind::Short
+                        | FastFieldKind::Int => {
+                            let lo = builder.ins().ireduce(types::I32, raw);
+                            builder.ins().sextend(types::I64, lo)
+                        }
+                        FastFieldKind::Float => {
+                            let lo = builder.ins().ireduce(types::I32, raw);
+                            builder.ins().uextend(types::I64, lo)
+                        }
+                        FastFieldKind::Long | FastFieldKind::Double | FastFieldKind::Reference => {
+                            raw
+                        }
+                    };
+                    builder.def_var(vars[usize::from(*dst)], val);
+                }
+                FastMhOp::HashCombine { dst, a, b } => {
+                    let va = builder.use_var(vars[usize::from(*a)]);
+                    let vb = builder.use_var(vars[usize::from(*b)]);
+                    let a32 = builder.ins().ireduce(types::I32, va);
+                    let b32 = builder.ins().ireduce(types::I32, vb);
+                    let prod = builder.ins().imul_imm_s(a32, 31);
+                    let sum = builder.ins().iadd(prod, b32);
+                    let res = builder.ins().sextend(types::I64, sum);
+                    builder.def_var(vars[usize::from(*dst)], res);
+                }
+                FastMhOp::EqI32 { dst, a, b } => {
+                    let va = builder.use_var(vars[usize::from(*a)]);
+                    let vb = builder.use_var(vars[usize::from(*b)]);
+                    let a32 = builder.ins().ireduce(types::I32, va);
+                    let b32 = builder.ins().ireduce(types::I32, vb);
+                    let eq = builder.ins().icmp(IntCC::Equal, a32, b32);
+                    let res = builder.ins().uextend(types::I64, eq);
+                    builder.def_var(vars[usize::from(*dst)], res);
+                }
+                FastMhOp::EqI64 { dst, a, b } => {
+                    let va = builder.use_var(vars[usize::from(*a)]);
+                    let vb = builder.use_var(vars[usize::from(*b)]);
+                    let eq = builder.ins().icmp(IntCC::Equal, va, vb);
+                    let res = builder.ins().uextend(types::I64, eq);
+                    builder.def_var(vars[usize::from(*dst)], res);
+                }
+                FastMhOp::BoolHashCode { dst, src } => {
+                    let v = builder.use_var(vars[usize::from(*src)]);
+                    let bit = builder.ins().band_imm_s(v, 1);
+                    let c_true = builder.ins().iconst(types::I64, 1231);
+                    let c_false = builder.ins().iconst(types::I64, 1237);
+                    let res = builder.ins().select(bit, c_true, c_false);
+                    builder.def_var(vars[usize::from(*dst)], res);
+                }
+                FastMhOp::LongHashCode { dst, src } => {
+                    let v = builder.use_var(vars[usize::from(*src)]);
+                    let hi = builder.ins().ushr_imm_u(v, 32);
+                    let x = builder.ins().bxor(v, hi);
+                    let lo = builder.ins().ireduce(types::I32, x);
+                    let res = builder.ins().sextend(types::I64, lo);
+                    builder.def_var(vars[usize::from(*dst)], res);
+                }
+                FastMhOp::CallFast {
+                    dst,
+                    fn_ptr,
+                    args,
+                    receiver_null_check,
+                    can_fallback_npe,
+                    ..
+                } => {
+                    if *receiver_null_check && let Some(&recv_reg) = args.first() {
+                        let recv = builder.use_var(vars[usize::from(recv_reg)]);
+                        let cont = builder.create_block();
+                        let fail_blk = if *can_fallback_npe {
+                            used_fallback = true;
+                            fallback_blk
+                        } else {
+                            used_npe = true;
+                            npe_blk
+                        };
+                        builder.ins().brif(recv, cont, &[], fail_blk, &[]);
+                        builder.switch_to_block(cont);
+                    }
+                    // Spill all tracked runtime-produced object registers to `FastShadowFrame`.
+                    if let Some((obj_slots, _)) = shadow_state {
+                        for (idx, &r) in tracked_obj_regs.iter().enumerate() {
+                            let rv = builder.use_var(vars[r]);
+                            builder
+                                .ins()
+                                .stack_store(ptr_type, rv, obj_slots, (idx * 8) as i32);
+                        }
+                    }
+                    let callee_arity = args.len();
+                    let sig_ref = *sig_cache.entry(callee_arity).or_insert_with(|| {
+                        let mut sig = Signature::new(call_conv);
+                        sig.params.push(AbiParam::new(ptr_type));
+                        if callee_arity <= MAX_REG_ARGS {
+                            for _ in 0..callee_arity {
+                                sig.params.push(AbiParam::new(types::I64));
+                            }
+                        } else {
+                            sig.params.push(AbiParam::new(ptr_type));
+                        }
+                        sig.returns.push(AbiParam::new(types::I64));
+                        builder.import_signature(sig)
+                    });
+                    let target_ptr = builder.ins().iconst(ptr_type, *fn_ptr as i64);
+                    let call_inst = if callee_arity <= MAX_REG_ARGS {
+                        let mut call_args = Vec::with_capacity(callee_arity + 1);
+                        call_args.push(ctx_ptr);
+                        for &r in args {
+                            call_args.push(builder.use_var(vars[usize::from(r)]));
+                        }
+                        builder.ins().call_indirect(sig_ref, target_ptr, &call_args)
+                    } else {
+                        let slot = builder.create_sized_stack_slot(StackSlotData::new(
+                            StackSlotKind::ExplicitSlot,
+                            (callee_arity * 8) as u32,
+                            3,
+                        ));
+                        for (i, &r) in args.iter().enumerate() {
+                            let av = builder.use_var(vars[usize::from(r)]);
+                            builder
+                                .ins()
+                                .stack_store(ptr_type, av, slot, (i * 8) as i32);
+                        }
+                        let args_addr = builder.ins().stack_addr(ptr_type, slot, 0);
+                        builder
+                            .ins()
+                            .call_indirect(sig_ref, target_ptr, &[ctx_ptr, args_addr])
+                    };
+                    let ret_val = builder.inst_results(call_inst)[0];
+                    let pending_exc = builder.ins().load(
+                        types::I64,
+                        MemFlagsData::trusted(),
+                        ctx_ptr,
+                        abi.ctx_pending_exception,
+                    );
+                    let ok_blk = builder.create_block();
+                    used_exc_ret = true;
+                    builder
+                        .ins()
+                        .brif(pending_exc, exc_ret_blk, &[], ok_blk, &[]);
+                    builder.switch_to_block(ok_blk);
+                    if let Some(d) = *dst {
+                        builder.def_var(vars[usize::from(d)], ret_val);
+                    }
+                }
+                FastMhOp::BranchIfZero {
+                    cond_reg,
+                    target_pc,
+                } => {
+                    let cond = builder.use_var(vars[usize::from(*cond_reg)]);
+                    let cond32 = builder.ins().ireduce(types::I32, cond);
+                    let target_blk = pc_blocks[usize::from(*target_pc)]
+                        .ok_or_else(|| InternalError("missing MhPlan branch target".to_owned()))?;
+                    let fallthrough = builder.create_block();
+                    builder
+                        .ins()
+                        .brif(cond32, fallthrough, &[], target_blk, &[]);
+                    builder.switch_to_block(fallthrough);
+                }
+                FastMhOp::Jump { target_pc } => {
+                    let target_blk = pc_blocks[usize::from(*target_pc)]
+                        .ok_or_else(|| InternalError("missing MhPlan jump target".to_owned()))?;
+                    builder.ins().jump(target_blk, &[]);
+                    terminated = true;
+                }
+            }
+        }
+
+        if !terminated {
+            builder.ins().jump(epilogue_blk, &[]);
+        }
+
+        // Normal epilogue.
+        builder.switch_to_block(epilogue_blk);
+        if let Some((_, prev_sf)) = shadow_state {
+            builder.ins().store(
+                MemFlagsData::trusted(),
+                prev_sf,
+                ctx_ptr,
+                abi.ctx_shadow_frame_top,
+            );
+        }
+        let raw_ret = if let Some(r) = spec.result_reg {
+            builder.use_var(vars[usize::from(r)])
+        } else {
+            builder.ins().iconst(types::I64, 0)
+        };
+        let final_ret = match spec.ret_narrow {
+            FastMhReturnNarrow::None => raw_ret,
+            FastMhReturnNarrow::Boolean => builder.ins().band_imm_s(raw_ret, 1),
+            FastMhReturnNarrow::Byte => {
+                let b = builder.ins().ireduce(types::I8, raw_ret);
+                builder.ins().sextend(types::I64, b)
+            }
+            FastMhReturnNarrow::Char => {
+                let c = builder.ins().ireduce(types::I16, raw_ret);
+                builder.ins().uextend(types::I64, c)
+            }
+            FastMhReturnNarrow::Short => {
+                let s = builder.ins().ireduce(types::I16, raw_ret);
+                builder.ins().sextend(types::I64, s)
+            }
+        };
+        builder.ins().return_(&[final_ret]);
+
+        // Cold fallback block: re-enters the exact Rust `MhPlan` interpreter via
+        // `jit_fast_call_sync_intrinsic` (only branched to before any side-effecting op).
+        builder.switch_to_block(fallback_blk);
+        if used_fallback {
+            if let Some((_, prev_sf)) = shadow_state {
+                builder.ins().store(
+                    MemFlagsData::trusted(),
+                    prev_sf,
+                    ctx_ptr,
+                    abi.ctx_shadow_frame_top,
+                );
+            }
+            let desc_val = builder
+                .ins()
+                .iconst(ptr_type, spec.fallback_desc_ptr as i64);
+            let args_ptr = if arity == 0 {
+                builder.ins().iconst(ptr_type, 0)
+            } else if arity <= MAX_REG_ARGS {
+                let slot = builder.create_sized_stack_slot(StackSlotData::new(
+                    StackSlotKind::ExplicitSlot,
+                    (arity * 8) as u32,
+                    3,
+                ));
+                for i in 0..arity {
+                    builder.ins().stack_store(
+                        ptr_type,
+                        entry_params[i + 1],
+                        slot,
+                        (i * 8) as i32,
+                    );
+                }
+                builder.ins().stack_addr(ptr_type, slot, 0)
+            } else {
+                entry_params[1]
+            };
+            let call = builder
+                .ins()
+                .call(call_sync_intrinsic, &[ctx_ptr, desc_val, args_ptr]);
+            let ret = builder.inst_results(call)[0];
+            builder.ins().return_(&[ret]);
+        } else {
+            let z = builder.ins().iconst(types::I64, 0);
+            builder.ins().return_(&[z]);
+        }
+
+        // Cold NPE block (used when a null check fails after a prior `CallFast`).
+        builder.switch_to_block(npe_blk);
+        if used_npe {
+            if let Some((_, prev_sf)) = shadow_state {
+                builder.ins().store(
+                    MemFlagsData::trusted(),
+                    prev_sf,
+                    ctx_ptr,
+                    abi.ctx_shadow_frame_top,
+                );
+            }
+            let bci_zero = builder.ins().iconst(types::I32, 0);
+            builder.ins().call(throw_npe, &[ctx_ptr, bci_zero]);
+            let z = builder.ins().iconst(types::I64, 0);
+            builder.ins().return_(&[z]);
+        } else {
+            let z = builder.ins().iconst(types::I64, 0);
+            builder.ins().return_(&[z]);
+        }
+
+        // Cold exception propagation block (when a `CallFast` set `ctx.pending_exception`).
+        builder.switch_to_block(exc_ret_blk);
+        if used_exc_ret {
+            if let Some((_, prev_sf)) = shadow_state {
+                builder.ins().store(
+                    MemFlagsData::trusted(),
+                    prev_sf,
+                    ctx_ptr,
+                    abi.ctx_shadow_frame_top,
+                );
+            }
+            let z = builder.ins().iconst(types::I64, 0);
+            builder.ins().return_(&[z]);
+        } else {
+            let z = builder.ins().iconst(types::I64, 0);
+            builder.ins().return_(&[z]);
+        }
+
+        builder.seal_all_blocks();
+        builder.finalize(target.frontend_config());
+    }
+
+    if let Err(errors) = codegen::verify_function(&module_ctx.func, target.flags_or_isa()) {
+        return Err(InternalError(format!(
+            "fast JIT native MhPlan IR verification failed: {errors}"
         )));
     }
     Ok((signature, module_ctx))
