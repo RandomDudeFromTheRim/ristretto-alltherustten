@@ -113,29 +113,37 @@ async fn launch(display_backend: Option<Arc<dyn ristretto_vm::DisplayBackend>>) 
     not(target_os = "dragonfly"),
     not(any(target_arch = "mips", target_arch = "mips64"))
 ))]
-#[tokio::main]
 #[expect(
     clippy::exit,
     reason = "CLI launcher terminates with the JVM exit code"
 )]
-async fn launch(display_backend: Option<Arc<dyn ristretto_vm::DisplayBackend>>) -> Result<()> {
-    startup_trace!("[cli] entry point");
-    let cli = Arguments::parse();
-    startup_trace!("[cli] argument parse");
-    logging::initialize()?;
-    startup_trace!("[cli] logging initialize");
-    let mut vm_holder = None;
-    match common_main_with_display(cli, &mut vm_holder, display_backend).await {
-        Ok(()) => {}
-        Err(Error::Exit(code)) => {
-            let _ = std::io::stdout().flush();
-            let _ = std::io::stderr().flush();
-            std::process::exit(code);
+fn launch(display_backend: Option<Arc<dyn ristretto_vm::DisplayBackend>>) -> Result<()> {
+    // Match the 8 MiB native stack reserve configured for the main thread so Tokio worker threads
+    // (which host spawned Java threads like Minecraft's Server/Worker threads) stay above
+    // `FAST_JIT_RED_ZONE` (3.5 MiB) instead of triggering `stacker::maybe_grow` OS allocations.
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_stack_size(8 * 1024 * 1024)
+        .build()?;
+    runtime.block_on(async move {
+        startup_trace!("[cli] entry point");
+        let cli = Arguments::parse();
+        startup_trace!("[cli] argument parse");
+        logging::initialize()?;
+        startup_trace!("[cli] logging initialize");
+        let mut vm_holder = None;
+        match common_main_with_display(cli, &mut vm_holder, display_backend).await {
+            Ok(()) => {}
+            Err(Error::Exit(code)) => {
+                let _ = std::io::stdout().flush();
+                let _ = std::io::stderr().flush();
+                std::process::exit(code);
+            }
+            Err(_) => std::process::exit(1),
         }
-        Err(_) => std::process::exit(1),
-    }
-    startup_trace!("[cli] main executed");
-    Ok(())
+        startup_trace!("[cli] main executed");
+        Ok(())
+    })
 }
 
 fn launcher_class_path(value: &std::ffi::OsStr) -> ClassPath {
