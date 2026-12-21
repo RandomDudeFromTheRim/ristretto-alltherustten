@@ -41,7 +41,7 @@ pub use registry::{register, static_entries};
 /// Methods from the COM-related packages
 pub mod com;
 /// Bridge for VM-managed native memory and foreign host pointers
-pub(crate) mod foreign_memory;
+pub mod foreign_memory;
 /// Core Java standard library methods
 pub mod java;
 /// JDK-specific internal methods

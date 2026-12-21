@@ -536,6 +536,34 @@ pub(crate) fn fast_helper_symbols() -> Vec<(&'static str, *const u8)> {
             symbols::CLASS_IS_ARRAY_FAST,
             jit_fast_class_is_array as *const u8,
         ),
+        (
+            symbols::UNSAFE_GET_LONG_FAST,
+            jit_fast_unsafe_get_long as *const u8,
+        ),
+        (
+            symbols::UNSAFE_GET_INT_FAST,
+            jit_fast_unsafe_get_int as *const u8,
+        ),
+        (
+            symbols::UNSAFE_GET_REF_FAST,
+            jit_fast_unsafe_get_ref as *const u8,
+        ),
+        (
+            symbols::UNSAFE_CAS_INT_FAST,
+            jit_fast_unsafe_cas_int as *const u8,
+        ),
+        (
+            symbols::UNSAFE_CAS_REF_FAST,
+            jit_fast_unsafe_cas_ref as *const u8,
+        ),
+        (
+            symbols::REF_GET0_FAST,
+            jit_fast_ref_get0 as *const u8,
+        ),
+        (
+            symbols::REF_REFERS_TO0_FAST,
+            jit_fast_ref_refers_to0 as *const u8,
+        ),
         (symbols::DEOPT_TRAP, deopt::jit_fast_deopt_trap as *const u8),
     ]
 }
@@ -2308,6 +2336,533 @@ extern "C" fn jit_fast_class_is_array(
     if let Some(started) = profile_start {
         let ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
         crate::perf_profile::record_ffi_helper("jit_fast_class_is_array", ns);
+    }
+    out
+}
+
+#[inline]
+const fn unsafe_load_ordering(order: i32) -> (Ordering, bool) {
+    match order {
+        1 => (Ordering::Acquire, true),
+        2 => (Ordering::SeqCst, true),
+        3 => (Ordering::Relaxed, true),
+        _ => (Ordering::Relaxed, false),
+    }
+}
+
+const UNSAFE_STATIC_OFFSET_MASK: i64 = 1 << 62;
+
+extern "C" fn jit_fast_unsafe_get_long(
+    ctx: *mut FastJitContext,
+    bci: i32,
+    base_bits: i64,
+    offset: i64,
+    order: i32,
+) -> i64 {
+    let profile_start = crate::perf_profile::is_enabled().then(std::time::Instant::now);
+    // SAFETY: JIT passes the live `FastJitContext` pinned on the stack of `execute_fast`.
+    let (jit_ctx, vm_ctx) = unsafe { ctx_and_vm(ctx) };
+    let (load_ord, atomic_unaligned) = unsafe_load_ordering(order);
+
+    let out = if base_bits == 0 {
+        match ristretto_intrinsics::foreign_memory::read_i64_ordered(
+            ristretto_types::VM::native_memory(&**vm_ctx.vm),
+            offset,
+            load_ord,
+        ) {
+            Ok(Some(v)) => v,
+            Ok(None) => offset,
+            Err(err) => {
+                exceptions::record_error(jit_ctx, vm_ctx, bci, err);
+                0
+            }
+        }
+    } else if (offset & UNSAFE_STATIC_OFFSET_MASK) == 0
+        && let Ok(off) = usize::try_from(offset)
+    {
+        let hdr = base_bits as usize as *mut ObjectHeader;
+        // SAFETY: `hdr` is non-null and rooted by the caller's `FastShadowFrame`.
+        let base = unsafe { ristretto_classloader::BorrowedObject::from_live_header(vm_ctx.gc, hdr) };
+        let res = if let Some(byte_len) = base.primitive_array_byte_len() {
+            if off >= byte_len {
+                Err(crate::JavaError::ArrayIndexOutOfBoundsException {
+                    index: i32::try_from(off).unwrap_or(i32::MAX),
+                    length: byte_len,
+                }
+                .into())
+            } else {
+                base.read_primitive_bytes_ordered::<8>(off, load_ord, atomic_unaligned)
+                    .map_err(crate::Error::from)
+                    .and_then(|opt| {
+                        opt.map(i64::from_ne_bytes).ok_or_else(|| {
+                            InternalError("Invalid primitive array".to_owned())
+                        })
+                    })
+            }
+        } else {
+            base.read_slot_ordered_raw(off, load_ord)
+                .map_err(crate::Error::from)
+                .map(|ret| match ret {
+                    ristretto_classloader::BorrowedReturn::Long(v) => v,
+                    ristretto_classloader::BorrowedReturn::Double(d) => d.to_bits() as i64,
+                    ristretto_classloader::BorrowedReturn::Null => 0,
+                    other => other.into_raw_bits() as i64,
+                })
+        };
+        match res {
+            Ok(v) => v,
+            Err(err) => {
+                exceptions::record_error(jit_ctx, vm_ctx, bci, err);
+                0
+            }
+        }
+    } else {
+        let mut params = ristretto_types::Parameters::default();
+        params.push(Value::Object(None));
+        params.push(Value::Object(GcObject::from_heap_ref_rooted(
+            vm_ctx.gc,
+            HeapRef(base_bits as usize as *mut ObjectHeader),
+        )));
+        params.push(Value::Long(offset));
+        let thread = vm_ctx.thread.clone();
+        match run_async_gc_safe(jit_ctx, vm_ctx, async move {
+            match order {
+                1 => ristretto_intrinsics::jdk::internal::misc::r#unsafe::get_long_acquire(thread, params).await,
+                2 => ristretto_intrinsics::jdk::internal::misc::r#unsafe::get_long_volatile(thread, params).await,
+                3 => ristretto_intrinsics::jdk::internal::misc::r#unsafe::get_long_opaque(thread, params).await,
+                _ => ristretto_intrinsics::jdk::internal::misc::r#unsafe::get_long(thread, params).await,
+            }
+        }) {
+            Ok(Some(Value::Long(v))) => v,
+            Ok(_) => 0,
+            Err(err) => {
+                exceptions::record_error(jit_ctx, vm_ctx, bci, err);
+                0
+            }
+        }
+    };
+
+    if let Some(started) = profile_start {
+        let ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        crate::perf_profile::record_ffi_helper("jit_fast_unsafe_get_long", ns);
+    }
+    out
+}
+
+extern "C" fn jit_fast_unsafe_get_int(
+    ctx: *mut FastJitContext,
+    bci: i32,
+    base_bits: i64,
+    offset: i64,
+    order: i32,
+) -> i32 {
+    let profile_start = crate::perf_profile::is_enabled().then(std::time::Instant::now);
+    // SAFETY: JIT passes the live `FastJitContext` pinned on the stack of `execute_fast`.
+    let (jit_ctx, vm_ctx) = unsafe { ctx_and_vm(ctx) };
+    let (load_ord, atomic_unaligned) = unsafe_load_ordering(order);
+
+    let out = if base_bits == 0 {
+        match ristretto_intrinsics::foreign_memory::read_i32_ordered(
+            ristretto_types::VM::native_memory(&**vm_ctx.vm),
+            offset,
+            load_ord,
+        ) {
+            Ok(Some(v)) => v,
+            Ok(None) => i32::try_from(offset).unwrap_or(0),
+            Err(err) => {
+                exceptions::record_error(jit_ctx, vm_ctx, bci, err);
+                0
+            }
+        }
+    } else if (offset & UNSAFE_STATIC_OFFSET_MASK) == 0
+        && let Ok(off) = usize::try_from(offset)
+    {
+        let hdr = base_bits as usize as *mut ObjectHeader;
+        // SAFETY: `hdr` is non-null and rooted by the caller's `FastShadowFrame`.
+        let base = unsafe { ristretto_classloader::BorrowedObject::from_live_header(vm_ctx.gc, hdr) };
+        let res = if let Some(byte_len) = base.primitive_array_byte_len() {
+            if off >= byte_len {
+                Err(crate::JavaError::ArrayIndexOutOfBoundsException {
+                    index: i32::try_from(off).unwrap_or(i32::MAX),
+                    length: byte_len,
+                }
+                .into())
+            } else {
+                base.read_primitive_bytes_ordered::<4>(off, load_ord, atomic_unaligned)
+                    .map_err(crate::Error::from)
+                    .and_then(|opt| {
+                        opt.map(i32::from_ne_bytes).ok_or_else(|| {
+                            InternalError("Invalid primitive array".to_owned())
+                        })
+                    })
+            }
+        } else {
+            base.read_slot_ordered_raw(off, load_ord)
+                .map_err(crate::Error::from)
+                .map(|ret| match ret {
+                    ristretto_classloader::BorrowedReturn::Int(v) => v,
+                    ristretto_classloader::BorrowedReturn::Float(f) => f.to_bits() as i32,
+                    ristretto_classloader::BorrowedReturn::Null => 0,
+                    other => other.into_raw_bits() as i32,
+                })
+        };
+        match res {
+            Ok(v) => v,
+            Err(err) => {
+                exceptions::record_error(jit_ctx, vm_ctx, bci, err);
+                0
+            }
+        }
+    } else {
+        let mut params = ristretto_types::Parameters::default();
+        params.push(Value::Object(None));
+        params.push(Value::Object(GcObject::from_heap_ref_rooted(
+            vm_ctx.gc,
+            HeapRef(base_bits as usize as *mut ObjectHeader),
+        )));
+        params.push(Value::Long(offset));
+        let thread = vm_ctx.thread.clone();
+        match run_async_gc_safe(jit_ctx, vm_ctx, async move {
+            match order {
+                1 => ristretto_intrinsics::jdk::internal::misc::r#unsafe::get_int_acquire(thread, params).await,
+                2 => ristretto_intrinsics::jdk::internal::misc::r#unsafe::get_int_volatile(thread, params).await,
+                3 => ristretto_intrinsics::jdk::internal::misc::r#unsafe::get_int_opaque(thread, params).await,
+                _ => ristretto_intrinsics::jdk::internal::misc::r#unsafe::get_int(thread, params).await,
+            }
+        }) {
+            Ok(Some(Value::Int(v))) => v,
+            Ok(_) => 0,
+            Err(err) => {
+                exceptions::record_error(jit_ctx, vm_ctx, bci, err);
+                0
+            }
+        }
+    };
+
+    if let Some(started) = profile_start {
+        let ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        crate::perf_profile::record_ffi_helper("jit_fast_unsafe_get_int", ns);
+    }
+    out
+}
+
+extern "C" fn jit_fast_unsafe_get_ref(
+    ctx: *mut FastJitContext,
+    bci: i32,
+    base_bits: i64,
+    offset: i64,
+    order: i32,
+) -> i64 {
+    let profile_start = crate::perf_profile::is_enabled().then(std::time::Instant::now);
+    // SAFETY: JIT passes the live `FastJitContext` pinned on the stack of `execute_fast`.
+    let (jit_ctx, vm_ctx) = unsafe { ctx_and_vm(ctx) };
+    let (load_ord, _) = unsafe_load_ordering(order);
+
+    let out = if base_bits != 0
+        && (offset & UNSAFE_STATIC_OFFSET_MASK) == 0
+        && let Ok(off) = usize::try_from(offset)
+    {
+        let hdr = base_bits as usize as *mut ObjectHeader;
+        // SAFETY: `hdr` is non-null and rooted by the caller's `FastShadowFrame`.
+        let base = unsafe { ristretto_classloader::BorrowedObject::from_live_header(vm_ctx.gc, hdr) };
+        let res = if base.is_reference_array() {
+            let index = off / size_of::<usize>();
+            base.read_ref_array_ordered_raw(index, load_ord)
+                .ok_or_else(|| {
+                    crate::JavaError::ArrayIndexOutOfBoundsException {
+                        index: i32::try_from(index).unwrap_or(i32::MAX),
+                        length: base.array_length(),
+                    }
+                    .into()
+                })
+        } else {
+            base.read_slot_ordered_raw(off, load_ord)
+                .map_err(crate::Error::from)
+        };
+        match res {
+            Ok(ret) => ret.into_raw_bits() as i64,
+            Err(err) => {
+                exceptions::record_error(jit_ctx, vm_ctx, bci, err);
+                0
+            }
+        }
+    } else {
+        let mut params = ristretto_types::Parameters::default();
+        params.push(Value::Object(None));
+        let base_val = if base_bits == 0 {
+            Value::Object(None)
+        } else {
+            Value::Object(GcObject::from_heap_ref_rooted(
+                vm_ctx.gc,
+                HeapRef(base_bits as usize as *mut ObjectHeader),
+            ))
+        };
+        params.push(base_val);
+        params.push(Value::Long(offset));
+        let thread = vm_ctx.thread.clone();
+        match run_async_gc_safe(jit_ctx, vm_ctx, async move {
+            match order {
+                1 => ristretto_intrinsics::jdk::internal::misc::r#unsafe::get_reference_acquire(thread, params).await,
+                2 => ristretto_intrinsics::jdk::internal::misc::r#unsafe::get_reference_volatile(thread, params).await,
+                3 => ristretto_intrinsics::jdk::internal::misc::r#unsafe::get_reference_opaque(thread, params).await,
+                _ => ristretto_intrinsics::jdk::internal::misc::r#unsafe::get_reference(thread, params).await,
+            }
+        }) {
+            Ok(Some(Value::Object(Some(obj)))) => obj.header_ptr() as usize as i64,
+            Ok(_) => 0,
+            Err(err) => {
+                exceptions::record_error(jit_ctx, vm_ctx, bci, err);
+                0
+            }
+        }
+    };
+
+    if let Some(started) = profile_start {
+        let ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        crate::perf_profile::record_ffi_helper("jit_fast_unsafe_get_ref", ns);
+    }
+    out
+}
+
+extern "C" fn jit_fast_unsafe_cas_int(
+    ctx: *mut FastJitContext,
+    bci: i32,
+    base_bits: i64,
+    offset: i64,
+    expected: i32,
+    new_val: i32,
+) -> i32 {
+    let profile_start = crate::perf_profile::is_enabled().then(std::time::Instant::now);
+    // SAFETY: JIT passes the live `FastJitContext` pinned on the stack of `execute_fast`.
+    let (jit_ctx, vm_ctx) = unsafe { ctx_and_vm(ctx) };
+
+    let out = if base_bits == 0 {
+        match ristretto_intrinsics::foreign_memory::compare_exchange(
+            ristretto_types::VM::native_memory(&**vm_ctx.vm),
+            offset,
+            expected.to_ne_bytes(),
+            new_val.to_ne_bytes(),
+        ) {
+            Ok(Some(bytes)) => i32::from(i32::from_ne_bytes(bytes) == expected),
+            Ok(None) => i32::from(i32::try_from(offset).unwrap_or(0) == expected),
+            Err(err) => {
+                exceptions::record_error(jit_ctx, vm_ctx, bci, err);
+                0
+            }
+        }
+    } else if (offset & UNSAFE_STATIC_OFFSET_MASK) == 0
+        && let Ok(off) = usize::try_from(offset)
+    {
+        let hdr = base_bits as usize as *mut ObjectHeader;
+        // SAFETY: `hdr` is non-null and rooted by the caller's `FastShadowFrame`.
+        let base = unsafe { ristretto_classloader::BorrowedObject::from_live_header(vm_ctx.gc, hdr) };
+        let res = if base.primitive_array_byte_len().is_some() {
+            base.compare_exchange_bytes(off, expected.to_ne_bytes(), new_val.to_ne_bytes())
+                .map_err(|err| InternalError(err.to_string()))
+                .and_then(|opt| {
+                    opt.map(|b| i32::from_ne_bytes(b) == expected).ok_or_else(|| {
+                        InternalError("Expected primitive array".to_owned())
+                    })
+                })
+        } else {
+            base.compare_exchange_int_slot(off, expected, new_val, -1)
+                .map_err(crate::Error::from)
+                .map(|w| w == expected)
+        };
+        match res {
+            Ok(ok) => i32::from(ok),
+            Err(err) => {
+                exceptions::record_error(jit_ctx, vm_ctx, bci, err);
+                0
+            }
+        }
+    } else {
+        let mut params = ristretto_types::Parameters::default();
+        params.push(Value::Object(None));
+        params.push(Value::Object(GcObject::from_heap_ref_rooted(
+            vm_ctx.gc,
+            HeapRef(base_bits as usize as *mut ObjectHeader),
+        )));
+        params.push(Value::Long(offset));
+        params.push(Value::Int(expected));
+        params.push(Value::Int(new_val));
+        let thread = vm_ctx.thread.clone();
+        match run_async_gc_safe(jit_ctx, vm_ctx, async move {
+            ristretto_intrinsics::jdk::internal::misc::r#unsafe::compare_and_set_int(thread, params).await
+        }) {
+            Ok(Some(Value::Int(v))) => v,
+            Ok(_) => 0,
+            Err(err) => {
+                exceptions::record_error(jit_ctx, vm_ctx, bci, err);
+                0
+            }
+        }
+    };
+
+    if let Some(started) = profile_start {
+        let ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        crate::perf_profile::record_ffi_helper("jit_fast_unsafe_cas_int", ns);
+    }
+    out
+}
+
+extern "C" fn jit_fast_unsafe_cas_ref(
+    ctx: *mut FastJitContext,
+    bci: i32,
+    base_bits: i64,
+    offset: i64,
+    expected_bits: i64,
+    new_bits: i64,
+) -> i32 {
+    let profile_start = crate::perf_profile::is_enabled().then(std::time::Instant::now);
+    // SAFETY: JIT passes the live `FastJitContext` pinned on the stack of `execute_fast`.
+    let (jit_ctx, vm_ctx) = unsafe { ctx_and_vm(ctx) };
+
+    let out = if base_bits == 0 {
+        exceptions::record_error(
+            jit_ctx,
+            vm_ctx,
+            bci,
+            crate::JavaError::NullPointerException(None).into(),
+        );
+        0
+    } else if (offset & UNSAFE_STATIC_OFFSET_MASK) == 0
+        && let Ok(off) = usize::try_from(offset)
+    {
+        let hdr = base_bits as usize as *mut ObjectHeader;
+        // SAFETY: `hdr`, `expected_bits`, and `new_bits` are rooted by the caller's `FastShadowFrame`.
+        let base = unsafe { ristretto_classloader::BorrowedObject::from_live_header(vm_ctx.gc, hdr) };
+        let expected_opt = unsafe {
+            ristretto_classloader::BorrowedObject::from_heap_ref(
+                vm_ctx.gc,
+                HeapRef(expected_bits as usize as *mut ObjectHeader),
+            )
+        };
+        let new_opt = unsafe {
+            ristretto_classloader::BorrowedObject::from_heap_ref(
+                vm_ctx.gc,
+                HeapRef(new_bits as usize as *mut ObjectHeader),
+            )
+        };
+        let res = if base.is_reference_array() {
+            base.compare_exchange_ref_array_raw(off / size_of::<usize>(), expected_opt, new_opt)
+                .map_err(|_| InternalError("Invalid reference array index".to_owned()))
+                .map(|(_, ok)| ok)
+        } else {
+            base.compare_exchange_ref_slot_raw(off, expected_opt, new_opt)
+                .map_err(crate::Error::from)
+                .map(|(_, ok)| ok)
+        };
+        match res {
+            Ok(ok) => i32::from(ok),
+            Err(err) => {
+                exceptions::record_error(jit_ctx, vm_ctx, bci, err);
+                0
+            }
+        }
+    } else {
+        let mut params = ristretto_types::Parameters::default();
+        params.push(Value::Object(None));
+        params.push(Value::Object(GcObject::from_heap_ref_rooted(
+            vm_ctx.gc,
+            HeapRef(base_bits as usize as *mut ObjectHeader),
+        )));
+        params.push(Value::Long(offset));
+        params.push(if expected_bits == 0 {
+            Value::Object(None)
+        } else {
+            Value::Object(GcObject::from_heap_ref_rooted(
+                vm_ctx.gc,
+                HeapRef(expected_bits as usize as *mut ObjectHeader),
+            ))
+        });
+        params.push(if new_bits == 0 {
+            Value::Object(None)
+        } else {
+            Value::Object(GcObject::from_heap_ref_rooted(
+                vm_ctx.gc,
+                HeapRef(new_bits as usize as *mut ObjectHeader),
+            ))
+        });
+        let thread = vm_ctx.thread.clone();
+        match run_async_gc_safe(jit_ctx, vm_ctx, async move {
+            ristretto_intrinsics::jdk::internal::misc::r#unsafe::compare_and_set_reference(thread, params).await
+        }) {
+            Ok(Some(Value::Int(v))) => v,
+            Ok(_) => 0,
+            Err(err) => {
+                exceptions::record_error(jit_ctx, vm_ctx, bci, err);
+                0
+            }
+        }
+    };
+
+    if let Some(started) = profile_start {
+        let ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        crate::perf_profile::record_ffi_helper("jit_fast_unsafe_cas_ref", ns);
+    }
+    out
+}
+
+extern "C" fn jit_fast_ref_get0(
+    ctx: *mut FastJitContext,
+    bci: i32,
+    ref_bits: i64,
+) -> i64 {
+    if ref_bits == 0 {
+        return 0;
+    }
+    let profile_start = crate::perf_profile::is_enabled().then(std::time::Instant::now);
+    // SAFETY: JIT passes the live `FastJitContext` pinned on the stack of `execute_fast`.
+    let (jit_ctx, vm_ctx) = unsafe { ctx_and_vm(ctx) };
+    let hdr = ref_bits as usize as *mut ObjectHeader;
+    // SAFETY: `hdr` is non-null and rooted by the caller's `FastShadowFrame`.
+    let obj = unsafe { ristretto_classloader::BorrowedObject::from_live_header(vm_ctx.gc, hdr) };
+    let out = match obj.read_referent_raw() {
+        Ok(ret) => ret.into_raw_bits() as i64,
+        Err(err) => {
+            exceptions::record_error(jit_ctx, vm_ctx, bci, err.into());
+            0
+        }
+    };
+    if let Some(started) = profile_start {
+        let ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        crate::perf_profile::record_ffi_helper("jit_fast_ref_get0", ns);
+    }
+    out
+}
+
+extern "C" fn jit_fast_ref_refers_to0(
+    ctx: *mut FastJitContext,
+    bci: i32,
+    ref_bits: i64,
+    target_bits: i64,
+) -> i32 {
+    if ref_bits == 0 {
+        return 0;
+    }
+    let profile_start = crate::perf_profile::is_enabled().then(std::time::Instant::now);
+    // SAFETY: JIT passes the live `FastJitContext` pinned on the stack of `execute_fast`.
+    let (jit_ctx, vm_ctx) = unsafe { ctx_and_vm(ctx) };
+    let hdr = ref_bits as usize as *mut ObjectHeader;
+    // SAFETY: `hdr` and `target_bits` are rooted by the caller's `FastShadowFrame`.
+    let obj = unsafe { ristretto_classloader::BorrowedObject::from_live_header(vm_ctx.gc, hdr) };
+    let target = unsafe {
+        ristretto_classloader::BorrowedObject::from_heap_ref(
+            vm_ctx.gc,
+            HeapRef(target_bits as usize as *mut ObjectHeader),
+        )
+    };
+    let out = match obj.referent_refers_to_raw(target) {
+        Ok(ok) => i32::from(ok),
+        Err(err) => {
+            exceptions::record_error(jit_ctx, vm_ctx, bci, err.into());
+            0
+        }
+    };
+    if let Some(started) = profile_start {
+        let ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        crate::perf_profile::record_ffi_helper("jit_fast_ref_refers_to0", ns);
     }
     out
 }

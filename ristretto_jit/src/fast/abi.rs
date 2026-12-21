@@ -2615,6 +2615,13 @@ pub mod symbols {
     pub const OBJECT_GET_CLASS_FAST: &str = "jit_fast_object_get_class";
     pub const CLASS_IS_PRIMITIVE_FAST: &str = "jit_fast_class_is_primitive";
     pub const CLASS_IS_ARRAY_FAST: &str = "jit_fast_class_is_array";
+    pub const UNSAFE_GET_LONG_FAST: &str = "jit_fast_unsafe_get_long";
+    pub const UNSAFE_GET_INT_FAST: &str = "jit_fast_unsafe_get_int";
+    pub const UNSAFE_GET_REF_FAST: &str = "jit_fast_unsafe_get_ref";
+    pub const UNSAFE_CAS_INT_FAST: &str = "jit_fast_unsafe_cas_int";
+    pub const UNSAFE_CAS_REF_FAST: &str = "jit_fast_unsafe_cas_ref";
+    pub const REF_GET0_FAST: &str = "jit_fast_ref_get0";
+    pub const REF_REFERS_TO0_FAST: &str = "jit_fast_ref_refers_to0";
     pub const DEOPT_TRAP: &str = "jit_fast_deopt_trap";
     pub const FREM: &str = "__ristretto_frem";
     pub const DREM: &str = "__ristretto_drem";

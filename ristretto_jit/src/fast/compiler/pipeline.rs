@@ -1098,23 +1098,38 @@ fn precount_method(
                                 | super::KnownIntrinsic::ObjectGetClass
                                 | super::KnownIntrinsic::ClassIsPrimitive
                                 | super::KnownIntrinsic::ClassIsArray
+                                | super::KnownIntrinsic::UnsafeGetLong(_)
+                                | super::KnownIntrinsic::UnsafeGetInt(_)
+                                | super::KnownIntrinsic::UnsafeGetRef(_)
+                                | super::KnownIntrinsic::UnsafeCasInt
+                                | super::KnownIntrinsic::UnsafeCasRef
+                                | super::KnownIntrinsic::ReferenceGet0
+                                | super::KnownIntrinsic::ReferenceRefersTo0
                         ) {
                             state.has_unfolded_ic_slow = true;
                             if is_hot {
                                 state.has_hot_unfolded_ic_slow = true;
                             }
-                            if matches!(
+                            if matches!(intr, super::KnownIntrinsic::UnsafeCasRef) {
+                                self_max_call_args = self_max_call_args.max(3);
+                            } else if matches!(
                                 intr,
                                 super::KnownIntrinsic::SystemArraycopy
                                     | super::KnownIntrinsic::ClassIsInstance
+                                    | super::KnownIntrinsic::ReferenceRefersTo0
                             ) {
-                                // `System.arraycopy` and `Class.isInstance` root 2 reference args.
+                                // Root 2 reference args on the shadow frame.
                                 self_max_call_args = self_max_call_args.max(2);
                             } else if matches!(
                                 intr,
                                 super::KnownIntrinsic::ObjectGetClass
                                     | super::KnownIntrinsic::ClassIsPrimitive
                                     | super::KnownIntrinsic::ClassIsArray
+                                    | super::KnownIntrinsic::UnsafeGetLong(_)
+                                    | super::KnownIntrinsic::UnsafeGetInt(_)
+                                    | super::KnownIntrinsic::UnsafeGetRef(_)
+                                    | super::KnownIntrinsic::UnsafeCasInt
+                                    | super::KnownIntrinsic::ReferenceGet0
                             ) {
                                 self_max_call_args = self_max_call_args.max(1);
                             }

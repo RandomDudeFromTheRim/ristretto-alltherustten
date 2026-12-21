@@ -293,7 +293,7 @@ pub(crate) fn read_i16(native_mem: &NativeMemory, address: i64) -> Result<Option
 
 /// Reads an `i32` (native endian) from VM-managed native memory or an authorized foreign host
 /// pointer with `ordering`.
-pub(crate) fn read_i32_ordered(
+pub fn read_i32_ordered(
     native_mem: &NativeMemory,
     address: i64,
     ordering: Ordering,
@@ -309,7 +309,7 @@ pub(crate) fn read_i32(native_mem: &NativeMemory, address: i64) -> Result<Option
 
 /// Reads an `i64` (native endian) from VM-managed native memory or an authorized foreign host
 /// pointer with `ordering`.
-pub(crate) fn read_i64_ordered(
+pub fn read_i64_ordered(
     native_mem: &NativeMemory,
     address: i64,
     ordering: Ordering,
@@ -660,7 +660,7 @@ fn compare_exchange_foreign<const N: usize>(
 
 /// Performs an atomic compare-and-exchange of `N` bytes in VM-managed native memory or an
 /// authorized foreign host pointer.
-pub(crate) fn compare_exchange<const N: usize>(
+pub fn compare_exchange<const N: usize>(
     native_mem: &NativeMemory,
     address: i64,
     expected: [u8; N],

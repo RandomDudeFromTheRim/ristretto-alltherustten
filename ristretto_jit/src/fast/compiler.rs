@@ -486,6 +486,13 @@ pub(crate) struct FastHelpers {
     pub(crate) object_get_class_fast: FuncRef,
     pub(crate) class_is_primitive_fast: FuncRef,
     pub(crate) class_is_array_fast: FuncRef,
+    pub(crate) unsafe_get_long_fast: FuncRef,
+    pub(crate) unsafe_get_int_fast: FuncRef,
+    pub(crate) unsafe_get_ref_fast: FuncRef,
+    pub(crate) unsafe_cas_int_fast: FuncRef,
+    pub(crate) unsafe_cas_ref_fast: FuncRef,
+    pub(crate) ref_get0_fast: FuncRef,
+    pub(crate) ref_refers_to0_fast: FuncRef,
     pub(crate) deopt_trap: FuncRef,
     pub(crate) frem: FuncRef,
     pub(crate) drem: FuncRef,
@@ -544,6 +551,15 @@ enum KnownIntrinsic {
     ObjectGetClass,
     ClassIsPrimitive,
     ClassIsArray,
+    ThreadOnSpinWait,
+    UnsafeFence,
+    UnsafeGetLong(i32),
+    UnsafeGetInt(i32),
+    UnsafeGetRef(i32),
+    UnsafeCasInt,
+    UnsafeCasRef,
+    ReferenceGet0,
+    ReferenceRefersTo0,
     ObjectInit,
 }
 
@@ -752,6 +768,111 @@ fn classify_intrinsic(
             b"isArray",
             b"()Z",
         ) => Some(KnownIntrinsic::ClassIsArray),
+        (CallTarget::Static(_), b"java/lang/Thread", b"onSpinWait", b"()V") => {
+            Some(KnownIntrinsic::ThreadOnSpinWait)
+        }
+        (
+            CallTarget::Virtual(_) | CallTarget::Special(_),
+            b"jdk/internal/misc/Unsafe" | b"sun/misc/Unsafe",
+            b"fullFence" | b"loadFence" | b"storeFence",
+            b"()V",
+        ) => Some(KnownIntrinsic::UnsafeFence),
+        (
+            CallTarget::Virtual(_) | CallTarget::Special(_),
+            b"jdk/internal/misc/Unsafe",
+            b"getLong",
+            b"(Ljava/lang/Object;J)J",
+        ) => Some(KnownIntrinsic::UnsafeGetLong(0)),
+        (
+            CallTarget::Virtual(_) | CallTarget::Special(_),
+            b"jdk/internal/misc/Unsafe",
+            b"getLongAcquire",
+            b"(Ljava/lang/Object;J)J",
+        ) => Some(KnownIntrinsic::UnsafeGetLong(1)),
+        (
+            CallTarget::Virtual(_) | CallTarget::Special(_),
+            b"jdk/internal/misc/Unsafe",
+            b"getLongVolatile",
+            b"(Ljava/lang/Object;J)J",
+        ) => Some(KnownIntrinsic::UnsafeGetLong(2)),
+        (
+            CallTarget::Virtual(_) | CallTarget::Special(_),
+            b"jdk/internal/misc/Unsafe",
+            b"getLongOpaque",
+            b"(Ljava/lang/Object;J)J",
+        ) => Some(KnownIntrinsic::UnsafeGetLong(3)),
+        (
+            CallTarget::Virtual(_) | CallTarget::Special(_),
+            b"jdk/internal/misc/Unsafe",
+            b"getInt",
+            b"(Ljava/lang/Object;J)I",
+        ) => Some(KnownIntrinsic::UnsafeGetInt(0)),
+        (
+            CallTarget::Virtual(_) | CallTarget::Special(_),
+            b"jdk/internal/misc/Unsafe",
+            b"getIntAcquire",
+            b"(Ljava/lang/Object;J)I",
+        ) => Some(KnownIntrinsic::UnsafeGetInt(1)),
+        (
+            CallTarget::Virtual(_) | CallTarget::Special(_),
+            b"jdk/internal/misc/Unsafe",
+            b"getIntVolatile",
+            b"(Ljava/lang/Object;J)I",
+        ) => Some(KnownIntrinsic::UnsafeGetInt(2)),
+        (
+            CallTarget::Virtual(_) | CallTarget::Special(_),
+            b"jdk/internal/misc/Unsafe",
+            b"getIntOpaque",
+            b"(Ljava/lang/Object;J)I",
+        ) => Some(KnownIntrinsic::UnsafeGetInt(3)),
+        (
+            CallTarget::Virtual(_) | CallTarget::Special(_),
+            b"jdk/internal/misc/Unsafe",
+            b"getReference",
+            b"(Ljava/lang/Object;J)Ljava/lang/Object;",
+        ) => Some(KnownIntrinsic::UnsafeGetRef(0)),
+        (
+            CallTarget::Virtual(_) | CallTarget::Special(_),
+            b"jdk/internal/misc/Unsafe",
+            b"getReferenceAcquire",
+            b"(Ljava/lang/Object;J)Ljava/lang/Object;",
+        ) => Some(KnownIntrinsic::UnsafeGetRef(1)),
+        (
+            CallTarget::Virtual(_) | CallTarget::Special(_),
+            b"jdk/internal/misc/Unsafe",
+            b"getReferenceVolatile",
+            b"(Ljava/lang/Object;J)Ljava/lang/Object;",
+        ) => Some(KnownIntrinsic::UnsafeGetRef(2)),
+        (
+            CallTarget::Virtual(_) | CallTarget::Special(_),
+            b"jdk/internal/misc/Unsafe",
+            b"getReferenceOpaque",
+            b"(Ljava/lang/Object;J)Ljava/lang/Object;",
+        ) => Some(KnownIntrinsic::UnsafeGetRef(3)),
+        (
+            CallTarget::Virtual(_) | CallTarget::Special(_),
+            b"jdk/internal/misc/Unsafe",
+            b"compareAndSetInt",
+            b"(Ljava/lang/Object;JII)Z",
+        ) => Some(KnownIntrinsic::UnsafeCasInt),
+        (
+            CallTarget::Virtual(_) | CallTarget::Special(_),
+            b"jdk/internal/misc/Unsafe",
+            b"compareAndSetReference",
+            b"(Ljava/lang/Object;JLjava/lang/Object;Ljava/lang/Object;)Z",
+        ) => Some(KnownIntrinsic::UnsafeCasRef),
+        (
+            CallTarget::Special(_) | CallTarget::Virtual(_),
+            b"java/lang/ref/Reference",
+            b"get0",
+            b"()Ljava/lang/Object;",
+        ) => Some(KnownIntrinsic::ReferenceGet0),
+        (
+            CallTarget::Special(_) | CallTarget::Virtual(_),
+            b"java/lang/ref/Reference" | b"java/lang/ref/PhantomReference",
+            b"refersTo0",
+            b"(Ljava/lang/Object;)Z",
+        ) => Some(KnownIntrinsic::ReferenceRefersTo0),
         (CallTarget::Special(_), b"java/lang/Object", b"<init>", b"()V") if object_init_noop => {
             Some(KnownIntrinsic::ObjectInit)
         }

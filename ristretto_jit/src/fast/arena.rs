@@ -235,6 +235,13 @@ pub(crate) struct HelperDecls {
     object_get_class_fast: HelperDecl,
     class_is_primitive_fast: HelperDecl,
     class_is_array_fast: HelperDecl,
+    unsafe_get_long_fast: HelperDecl,
+    unsafe_get_int_fast: HelperDecl,
+    unsafe_get_ref_fast: HelperDecl,
+    unsafe_cas_int_fast: HelperDecl,
+    unsafe_cas_ref_fast: HelperDecl,
+    ref_get0_fast: HelperDecl,
+    ref_refers_to0_fast: HelperDecl,
     deopt_trap: HelperDecl,
     frem: HelperDecl,
     drem: HelperDecl,
@@ -253,7 +260,7 @@ impl HelperDecls {
     {
         let ptr = target.pointer_type();
         let call_conv = target.default_call_conv();
-        let mut symbol_names: Vec<&'static str> = Vec::with_capacity(40);
+        let mut symbol_names: Vec<&'static str> = Vec::with_capacity(48);
         let mut decl =
             |name: &'static str, params: &[Type], returns: &[Type]| -> Result<HelperDecl> {
                 let mut sig = Signature::new(call_conv);
@@ -437,6 +444,55 @@ impl HelperDecls {
             &[ptr, types::I32, types::I64],
             &[types::I32],
         )?;
+        let unsafe_get_long_fast = decl(
+            symbols::UNSAFE_GET_LONG_FAST,
+            &[ptr, types::I32, types::I64, types::I64, types::I32],
+            &[types::I64],
+        )?;
+        let unsafe_get_int_fast = decl(
+            symbols::UNSAFE_GET_INT_FAST,
+            &[ptr, types::I32, types::I64, types::I64, types::I32],
+            &[types::I32],
+        )?;
+        let unsafe_get_ref_fast = decl(
+            symbols::UNSAFE_GET_REF_FAST,
+            &[ptr, types::I32, types::I64, types::I64, types::I32],
+            &[types::I64],
+        )?;
+        let unsafe_cas_int_fast = decl(
+            symbols::UNSAFE_CAS_INT_FAST,
+            &[
+                ptr,
+                types::I32,
+                types::I64,
+                types::I64,
+                types::I32,
+                types::I32,
+            ],
+            &[types::I32],
+        )?;
+        let unsafe_cas_ref_fast = decl(
+            symbols::UNSAFE_CAS_REF_FAST,
+            &[
+                ptr,
+                types::I32,
+                types::I64,
+                types::I64,
+                types::I64,
+                types::I64,
+            ],
+            &[types::I32],
+        )?;
+        let ref_get0_fast = decl(
+            symbols::REF_GET0_FAST,
+            &[ptr, types::I32, types::I64],
+            &[types::I64],
+        )?;
+        let ref_refers_to0_fast = decl(
+            symbols::REF_REFERS_TO0_FAST,
+            &[ptr, types::I32, types::I64, types::I64],
+            &[types::I32],
+        )?;
         let deopt_trap = decl(
             symbols::DEOPT_TRAP,
             &[ptr, types::I32, ptr, ptr, types::I32],
@@ -484,6 +540,13 @@ impl HelperDecls {
             object_get_class_fast,
             class_is_primitive_fast,
             class_is_array_fast,
+            unsafe_get_long_fast,
+            unsafe_get_int_fast,
+            unsafe_get_ref_fast,
+            unsafe_cas_int_fast,
+            unsafe_cas_ref_fast,
+            ref_get0_fast,
+            ref_refers_to0_fast,
             deopt_trap,
             frem,
             drem,
@@ -553,6 +616,13 @@ impl HelperDecls {
             object_get_class_fast: self.object_get_class_fast.import_into(func),
             class_is_primitive_fast: self.class_is_primitive_fast.import_into(func),
             class_is_array_fast: self.class_is_array_fast.import_into(func),
+            unsafe_get_long_fast: self.unsafe_get_long_fast.import_into(func),
+            unsafe_get_int_fast: self.unsafe_get_int_fast.import_into(func),
+            unsafe_get_ref_fast: self.unsafe_get_ref_fast.import_into(func),
+            unsafe_cas_int_fast: self.unsafe_cas_int_fast.import_into(func),
+            unsafe_cas_ref_fast: self.unsafe_cas_ref_fast.import_into(func),
+            ref_get0_fast: self.ref_get0_fast.import_into(func),
+            ref_refers_to0_fast: self.ref_refers_to0_fast.import_into(func),
             deopt_trap: self.deopt_trap.import_into(func),
             frem: self.frem.import_into(func),
             drem: self.drem.import_into(func),
