@@ -443,6 +443,7 @@ mod tests {
             jit_stack_ptr: std::ptr::null_mut(),
             coop_budget: 0,
             coop_yield_pending: 0,
+            current_thread_obj: 0,
         };
         let ctx_ptr: *mut FastJitContext = &raw mut jit_ctx;
 

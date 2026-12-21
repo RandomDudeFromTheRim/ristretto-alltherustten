@@ -205,6 +205,9 @@ pub struct FastJitContext {
     pub coop_budget: u32,
     /// Set to `1` when a `wasm32` slow-path helper encountered `Poll::Pending` or cooperative yield.
     pub coop_yield_pending: u32,
+    /// Pinned raw `*mut ObjectHeader` of the current platform thread's `java.lang.Thread` object
+    /// (`0` if uninitialized or when a virtual thread is mounted, falling back to `current_thread_slow`).
+    pub current_thread_obj: u64,
 }
 
 impl FastJitContext {
@@ -240,6 +243,7 @@ impl FastJitContext {
     pub const JIT_STACK_PTR_OFFSET: i32 = offset_of!(Self, jit_stack_ptr) as i32;
     pub const COOP_BUDGET_OFFSET: i32 = offset_of!(Self, coop_budget) as i32;
     pub const COOP_YIELD_PENDING_OFFSET: i32 = offset_of!(Self, coop_yield_pending) as i32;
+    pub const CURRENT_THREAD_OBJ_OFFSET: i32 = offset_of!(Self, current_thread_obj) as i32;
 }
 
 /// Native stack-allocated shadow frame for Fast-JIT GC root scanning and stack walking.
@@ -304,6 +308,7 @@ pub struct AbiLayout {
     pub ctx_jit_stack_ptr: i32,
     pub ctx_coop_budget: i32,
     pub ctx_coop_yield_pending: i32,
+    pub ctx_current_thread_obj: i32,
     // FastShadowFrame layout
     pub sf_size: u32,
     pub sf_prev: i32,
@@ -352,6 +357,7 @@ impl AbiLayout {
         ctx_jit_stack_ptr: 224,
         ctx_coop_budget: 232,
         ctx_coop_yield_pending: 236,
+        ctx_current_thread_obj: 240,
         sf_size: 56,
         sf_prev: 0,
         sf_count: 8,
@@ -397,6 +403,7 @@ impl AbiLayout {
         ctx_jit_stack_ptr: 184,
         ctx_coop_budget: 188,
         ctx_coop_yield_pending: 192,
+        ctx_current_thread_obj: 200,
         sf_size: 32,
         sf_prev: 0,
         sf_count: 4,
@@ -459,6 +466,7 @@ const _: () = {
     assert!(a.ctx_jit_stack_ptr == FastJitContext::JIT_STACK_PTR_OFFSET);
     assert!(a.ctx_coop_budget == FastJitContext::COOP_BUDGET_OFFSET);
     assert!(a.ctx_coop_yield_pending == FastJitContext::COOP_YIELD_PENDING_OFFSET);
+    assert!(a.ctx_current_thread_obj == FastJitContext::CURRENT_THREAD_OBJ_OFFSET);
     assert!(a.sf_size == FastShadowFrame::SIZE);
     assert!(a.sf_prev == FastShadowFrame::PREV_OFFSET);
     assert!(a.sf_count == FastShadowFrame::COUNT_OFFSET);
@@ -502,6 +510,7 @@ const _: () = {
     assert!(a.ctx_jit_stack_ptr == FastJitContext::JIT_STACK_PTR_OFFSET);
     assert!(a.ctx_coop_budget == FastJitContext::COOP_BUDGET_OFFSET);
     assert!(a.ctx_coop_yield_pending == FastJitContext::COOP_YIELD_PENDING_OFFSET);
+    assert!(a.ctx_current_thread_obj == FastJitContext::CURRENT_THREAD_OBJ_OFFSET);
     assert!(a.sf_size == FastShadowFrame::SIZE);
     assert!(a.sf_prev == FastShadowFrame::PREV_OFFSET);
     assert!(a.sf_count == FastShadowFrame::COUNT_OFFSET);
@@ -2599,6 +2608,9 @@ pub mod symbols {
     pub const EXCEPTION_MATCHES: &str = "jit_fast_exception_matches";
     pub const TAKE_EXCEPTION: &str = "jit_fast_take_exception";
     pub const CALL_SYNC_INTRINSIC: &str = "jit_fast_call_sync_intrinsic";
+    pub const CURRENT_THREAD_SLOW: &str = "jit_fast_current_thread_slow";
+    pub const IDENTITY_HASH_SLOW: &str = "jit_fast_identity_hash_slow";
+    pub const ARRAYCOPY_FAST: &str = "jit_fast_arraycopy";
     pub const DEOPT_TRAP: &str = "jit_fast_deopt_trap";
     pub const FREM: &str = "__ristretto_frem";
     pub const DREM: &str = "__ristretto_drem";

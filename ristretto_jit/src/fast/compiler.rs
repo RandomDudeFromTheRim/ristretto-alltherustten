@@ -479,6 +479,9 @@ pub(crate) struct FastHelpers {
     pub(crate) athrow: FuncRef,
     pub(crate) exception_matches: FuncRef,
     pub(crate) take_exception: FuncRef,
+    pub(crate) current_thread_slow: FuncRef,
+    pub(crate) identity_hash_slow: FuncRef,
+    pub(crate) arraycopy_fast: FuncRef,
     pub(crate) deopt_trap: FuncRef,
     pub(crate) frem: FuncRef,
     pub(crate) drem: FuncRef,
@@ -529,6 +532,10 @@ enum KnownIntrinsic {
     FloatToRawIntBits,
     FloatToIntBits,
     FloatIntBitsToFloat,
+    ThreadCurrentThread,
+    SystemIdentityHashCode,
+    ObjectHashCodeSpecial,
+    SystemArraycopy,
     ObjectInit,
 }
 
@@ -692,6 +699,27 @@ fn classify_intrinsic(
         (CallTarget::Static(_), b"java/lang/Float", b"intBitsToFloat", b"(I)F") => {
             Some(KnownIntrinsic::FloatIntBitsToFloat)
         }
+        (
+            CallTarget::Static(_),
+            b"java/lang/Thread",
+            b"currentThread",
+            b"()Ljava/lang/Thread;",
+        ) => Some(KnownIntrinsic::ThreadCurrentThread),
+        (
+            CallTarget::Static(_),
+            b"java/lang/System",
+            b"identityHashCode",
+            b"(Ljava/lang/Object;)I",
+        ) => Some(KnownIntrinsic::SystemIdentityHashCode),
+        (CallTarget::Special(_), b"java/lang/Object", b"hashCode", b"()I") => {
+            Some(KnownIntrinsic::ObjectHashCodeSpecial)
+        }
+        (
+            CallTarget::Static(_),
+            b"java/lang/System",
+            b"arraycopy",
+            b"(Ljava/lang/Object;ILjava/lang/Object;II)V",
+        ) => Some(KnownIntrinsic::SystemArraycopy),
         (CallTarget::Special(_), b"java/lang/Object", b"<init>", b"()V") if object_init_noop => {
             Some(KnownIntrinsic::ObjectInit)
         }

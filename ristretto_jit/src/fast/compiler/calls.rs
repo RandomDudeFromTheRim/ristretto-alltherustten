@@ -21,7 +21,7 @@ use crate::control_flow_graph::{self, StackType};
 use crate::fast::abi::{
     AbiLayout, CallIc, CallIcMega, CallIcMegaEntry, CallIcPic, DeoptFrameDesc, DeoptReason,
     DeoptSite, FastIcTable, FastJitContext, FastValueKind, FlatHeapAbi, IndyIc, MAX_REG_ARGS,
-    PIC_ENTRIES,
+    PIC_ENTRIES, header_bits,
 };
 use crate::fast::wasm_backend::CompileTarget;
 use crate::instruction::{CallTarget, call_signature};
@@ -950,6 +950,140 @@ pub(super) fn emit_invoke(
                 let bits = stack.pop_int(builder)?;
                 let v = builder.ins().bitcast(types::F32, MemFlagsData::new(), bits);
                 return stack.push_float(builder, v);
+            }
+            KnownIntrinsic::ThreadCurrentThread => {
+                let fast_val = builder.ins().load(
+                    types::I64,
+                    MemFlagsData::trusted(),
+                    emit.ctx_ptr,
+                    emit.abi.ctx_current_thread_obj,
+                );
+                let slow_blk = builder.create_block();
+                let done_blk = builder.create_block();
+                builder.set_cold_block(slow_blk);
+                builder.append_block_param(done_blk, types::I64);
+                builder.ins().brif(
+                    fast_val,
+                    done_blk,
+                    &[BlockArg::Value(fast_val)],
+                    slow_blk,
+                    &[],
+                );
+                builder.seal_block(slow_blk);
+                builder.switch_to_block(slow_blk);
+                let refs = stack_live_refs(stack);
+                let leaf_prev = emit.shadow.spill_and_link(builder, locals, &refs, &[], bci)?;
+                let call = builder
+                    .ins()
+                    .call(emit.helpers.current_thread_slow, &[emit.ctx_ptr]);
+                let slow_val = builder.inst_results(call)[0];
+                emit.shadow.unlink_if_leaf(builder, leaf_prev);
+                builder.ins().jump(done_blk, &[BlockArg::Value(slow_val)]);
+                builder.seal_block(done_blk);
+                builder.switch_to_block(done_blk);
+                let res = builder.block_params(done_blk)[0];
+                return stack.push_object(builder, res);
+            }
+            KnownIntrinsic::SystemIdentityHashCode | KnownIntrinsic::ObjectHashCodeSpecial => {
+                let obj = stack.pop_object(builder)?;
+                let is_special = matches!(intrinsic, KnownIntrinsic::ObjectHashCodeSpecial);
+                let done_blk = builder.create_block();
+                builder.append_block_param(done_blk, types::I32);
+                let non_null_blk = builder.create_block();
+                if is_special {
+                    let refs = stack_live_refs(stack);
+                    emit.emit_null_check(builder, locals, &refs, obj, bci)?;
+                    builder.ins().jump(non_null_blk, &[]);
+                } else {
+                    let null_blk = builder.create_block();
+                    builder.set_cold_block(null_blk);
+                    builder.ins().brif(obj, non_null_blk, &[], null_blk, &[]);
+                    builder.seal_block(null_blk);
+                    builder.switch_to_block(null_blk);
+                    let zero = builder.ins().iconst(types::I32, 0);
+                    builder.ins().jump(done_blk, &[BlockArg::Value(zero)]);
+                }
+                builder.seal_block(non_null_blk);
+                builder.switch_to_block(non_null_blk);
+                let obj_ptr = i64_to_ptr(builder, emit.ptr_type, obj);
+                let mw_addr = if emit.heap.mark_word_offset == 0 {
+                    obj_ptr
+                } else {
+                    builder
+                        .ins()
+                        .iadd_imm_s(obj_ptr, i64::from(emit.heap.mark_word_offset))
+                };
+                let mw = builder
+                    .ins()
+                    .atomic_load(types::I64, MemFlagsData::trusted(), mw_addr);
+                let has_hash = builder
+                    .ins()
+                    .band_imm_s(mw, header_bits::HASH_BIT as i64);
+                let fast_blk = builder.create_block();
+                let slow_blk = builder.create_block();
+                builder.set_cold_block(slow_blk);
+                builder.ins().brif(has_hash, fast_blk, &[], slow_blk, &[]);
+                builder.seal_block(fast_blk);
+                builder.seal_block(slow_blk);
+
+                builder.switch_to_block(fast_blk);
+                let id = builder
+                    .ins()
+                    .ushr_imm_u(mw, i64::from(header_bits::ID_HASH_SHIFT));
+                let c1 = builder
+                    .ins()
+                    .iconst(types::I64, 0x9e37_79b9_7f4a_7c15_u64 as i64);
+                let c2 = builder
+                    .ins()
+                    .iconst(types::I64, 0xbf58_476d_1ce4_e5b9_u64 as i64);
+                let c3 = builder
+                    .ins()
+                    .iconst(types::I64, 0x94d0_49bb_1331_11eb_u64 as i64);
+                let h = builder.ins().imul(id, c1);
+                let t1 = builder.ins().ushr_imm_u(h, 30);
+                let h = builder.ins().bxor(h, t1);
+                let h = builder.ins().imul(h, c2);
+                let t2 = builder.ins().ushr_imm_u(h, 27);
+                let h = builder.ins().bxor(h, t2);
+                let h = builder.ins().imul(h, c3);
+                let t3 = builder.ins().ushr_imm_u(h, 31);
+                let h = builder.ins().bxor(h, t3);
+                let hi = builder.ins().ushr_imm_u(h, 32);
+                let folded = builder.ins().bxor(h, hi);
+                let h32 = builder.ins().ireduce(types::I32, folded);
+                let h31 = builder.ins().band_imm_s(h32, 0x7fff_ffff_i64);
+                builder.ins().jump(done_blk, &[BlockArg::Value(h31)]);
+
+                builder.switch_to_block(slow_blk);
+                let call = builder
+                    .ins()
+                    .call(emit.helpers.identity_hash_slow, &[emit.ctx_ptr, obj]);
+                let slow_hash = builder.inst_results(call)[0];
+                builder.ins().jump(done_blk, &[BlockArg::Value(slow_hash)]);
+
+                builder.seal_block(done_blk);
+                builder.switch_to_block(done_blk);
+                let res = builder.block_params(done_blk)[0];
+                return stack.push_int(builder, res);
+            }
+            KnownIntrinsic::SystemArraycopy => {
+                let len = stack.pop_int(builder)?;
+                let dst_pos = stack.pop_int(builder)?;
+                let dst = stack.pop_object(builder)?;
+                let src_pos = stack.pop_int(builder)?;
+                let src = stack.pop_object(builder)?;
+                let refs = stack_live_refs(stack);
+                let leaf_prev =
+                    emit.shadow
+                        .spill_and_link(builder, locals, &refs, &[src, dst], bci)?;
+                let bci_val = builder.ins().iconst(types::I32, bci as i64);
+                let _ = builder.ins().call(
+                    emit.helpers.arraycopy_fast,
+                    &[emit.ctx_ptr, bci_val, src, src_pos, dst, dst_pos, len],
+                );
+                emit.shadow.unlink_if_leaf(builder, leaf_prev);
+                emit.emit_pending_exception_check(builder, bci);
+                return Ok(());
             }
             KnownIntrinsic::ObjectInit => {
                 let recv = stack.pop_object(builder)?;

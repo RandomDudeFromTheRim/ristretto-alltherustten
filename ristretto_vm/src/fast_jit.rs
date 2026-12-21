@@ -508,6 +508,18 @@ pub(crate) fn fast_helper_symbols() -> Vec<(&'static str, *const u8)> {
             symbols::CALL_SYNC_INTRINSIC,
             intrinsics::jit_fast_call_sync_intrinsic as *const u8,
         ),
+        (
+            symbols::CURRENT_THREAD_SLOW,
+            jit_fast_current_thread_slow as *const u8,
+        ),
+        (
+            symbols::IDENTITY_HASH_SLOW,
+            jit_fast_identity_hash_slow as *const u8,
+        ),
+        (
+            symbols::ARRAYCOPY_FAST,
+            jit_fast_arraycopy as *const u8,
+        ),
         (symbols::DEOPT_TRAP, deopt::jit_fast_deopt_trap as *const u8),
     ]
 }
@@ -997,6 +1009,7 @@ pub(crate) async fn execute_fast(
         jit_stack_ptr: initial_jit_stack_ptr,
         coop_budget: initial_coop_budget,
         coop_yield_pending: 0,
+        current_thread_obj: current_thread_header_u64(thread),
     };
 
     let entry_monitor_checkpoint = thread.explicit_monitors_checkpoint();
@@ -1210,6 +1223,7 @@ pub(crate) async fn execute_fast_osr_outcome(
         jit_stack_ptr: initial_jit_stack_ptr,
         coop_budget: initial_coop_budget,
         coop_yield_pending: 0,
+        current_thread_obj: current_thread_header_u64(thread),
     };
 
     let entry_monitor_checkpoint = thread.explicit_monitors_checkpoint();
@@ -1370,6 +1384,16 @@ fn tlab_sync_out(jit_ctx: &mut FastJitContext, vm_ctx: &FastVmContext<'_>) {
 }
 
 #[inline]
+fn current_thread_header_u64(thread: &Thread) -> u64 {
+    if thread.has_mounted_continuation() {
+        return 0;
+    }
+    match ristretto_types::Thread::try_java_object_sync(thread) {
+        Some(Value::Object(Some(obj))) => obj.header_ptr() as usize as u64,
+        _ => 0,
+    }
+}
+
 fn tlab_sync_in(jit_ctx: &mut FastJitContext, vm_ctx: &FastVmContext<'_>) {
     let (cur, lim, mw) = vm_ctx.gc_ctx.jit_tlab_sync_in();
     jit_ctx.tlab_cursor = cur;
@@ -1377,6 +1401,7 @@ fn tlab_sync_in(jit_ctx: &mut FastJitContext, vm_ctx: &FastVmContext<'_>) {
     jit_ctx.tlab_span_start = cur;
     jit_ctx.alloc_mark_word = mw;
     jit_ctx.local_alloc_objects = 0;
+    jit_ctx.current_thread_obj = current_thread_header_u64(vm_ctx.thread);
 }
 
 /// Minimum remaining native stack required before entering or re-entering compiled fast-JIT code
@@ -1852,6 +1877,198 @@ pub(super) fn root_thin_lock(
     (jit_ctx.thin_lock_obj != 0).then(|| {
         GcObject::from_live_header_rooted(gc, jit_ctx.thin_lock_obj as usize as *mut ObjectHeader)
     })
+}
+
+#[inline]
+fn mix_identity_hash_bits(id: u64) -> i32 {
+    let mut h = id.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    h = (h ^ (h >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h = (h ^ (h >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^= h >> 31;
+    (((h ^ (h >> 32)) as u32) & 0x7fff_ffff) as i32
+}
+
+extern "C" fn jit_fast_current_thread_slow(ctx: *mut FastJitContext) -> i64 {
+    guard_ffi(
+        ctx,
+        "jit_fast_current_thread_slow",
+        std::panic::AssertUnwindSafe(|| {
+            // SAFETY: JIT passes the live `FastJitContext` pinned on the stack of `execute_fast`.
+            let (jit_ctx, vm_ctx) = unsafe { ctx_and_vm(ctx) };
+            if let Some(Value::Object(Some(obj))) =
+                ristretto_types::Thread::try_java_object_sync(&**vm_ctx.thread)
+            {
+                let ptr = obj.header_ptr() as usize as u64;
+                if !vm_ctx.thread.has_mounted_continuation() {
+                    jit_ctx.current_thread_obj = ptr;
+                }
+                return ptr as i64;
+            }
+            let thread = vm_ctx.thread.clone();
+            match run_async_gc_safe(jit_ctx, vm_ctx, async move {
+                Ok(ristretto_types::Thread::java_object(&*thread).await)
+            }) {
+                Ok(Value::Object(Some(obj))) => {
+                    let ptr = obj.header_ptr() as usize as u64;
+                    if !vm_ctx.thread.has_mounted_continuation() {
+                        jit_ctx.current_thread_obj = ptr;
+                    }
+                    ptr as i64
+                }
+                _ => 0,
+            }
+        }),
+    )
+}
+
+extern "C" fn jit_fast_identity_hash_slow(ctx: *mut FastJitContext, obj_bits: i64) -> i32 {
+    if obj_bits == 0 {
+        return 0;
+    }
+    // SAFETY: `ctx` is live and `obj_bits` is a non-null live flat object header on the mutator thread.
+    let (_, vm_ctx) = unsafe { ctx_and_vm(ctx) };
+    let hdr = obj_bits as usize as *mut ObjectHeader;
+    // SAFETY: `hdr` is non-null and rooted by the caller's frame/registers.
+    let id = unsafe { vm_ctx.gc.flat_object_identity(hdr) }
+        .to_i64()
+        .cast_unsigned();
+    mix_identity_hash_bits(id)
+}
+
+extern "C" fn jit_fast_arraycopy(
+    ctx: *mut FastJitContext,
+    bci: i32,
+    src_bits: i64,
+    src_pos_i32: i32,
+    dst_bits: i64,
+    dst_pos_i32: i32,
+    len_i32: i32,
+) {
+    // Fast direct path without `catch_unwind` or `BorrowedValue` packing for the 99.9% valid case.
+    let profile_start = crate::perf_profile::is_enabled().then(std::time::Instant::now);
+    // SAFETY: JIT passes the live `FastJitContext` pinned on the stack of `execute_fast`.
+    let (jit_ctx, vm_ctx) = unsafe { ctx_and_vm(ctx) };
+
+    let mut handled = false;
+    if src_bits == 0 || dst_bits == 0 {
+        exceptions::record_error(
+            jit_ctx,
+            vm_ctx,
+            bci,
+            crate::JavaError::NullPointerException(None).into(),
+        );
+        handled = true;
+    } else {
+        let src_hdr = src_bits as usize as *mut ObjectHeader;
+        let dst_hdr = dst_bits as usize as *mut ObjectHeader;
+        // SAFETY: both `src_hdr` and `dst_hdr` are non-null and rooted by the caller's ShadowFrame.
+        let (src_tid, src_len) = unsafe { ((*src_hdr).type_id, (*src_hdr).aux as usize) };
+        let (dst_tid, dst_len) = unsafe { ((*dst_hdr).type_id, (*dst_hdr).aux as usize) };
+
+        if let Some(elem_size) =
+            ristretto_classloader::gc_object::primitive_array_element_size(src_tid)
+        {
+            if src_tid == dst_tid
+                && src_pos_i32 >= 0
+                && dst_pos_i32 >= 0
+                && len_i32 >= 0
+                && (src_pos_i32 as usize)
+                    .checked_add(len_i32 as usize)
+                    .is_some_and(|e| e <= src_len)
+                && (dst_pos_i32 as usize)
+                    .checked_add(len_i32 as usize)
+                    .is_some_and(|e| e <= dst_len)
+            {
+                if len_i32 > 0 {
+                    // SAFETY: matching primitive array types and verified in-bounds ranges.
+                    unsafe {
+                        ristretto_classloader::gc_object::flat_arraycopy_prim_raw(
+                            src_hdr,
+                            src_pos_i32 as usize,
+                            dst_hdr,
+                            dst_pos_i32 as usize,
+                            len_i32 as usize,
+                            elem_size,
+                        );
+                    }
+                }
+                handled = true;
+            }
+        } else if (src_tid == dst_tid || dst_tid == jit_ctx.object_array_type_id)
+            && vm_ctx
+                .gc
+                .types()
+                .get(src_tid)
+                .is_some_and(|d| d.kind == ristretto_gc::FlatObjectKind::ReferenceArray)
+            && (src_tid == dst_tid
+                || vm_ctx
+                    .gc
+                    .types()
+                    .get(dst_tid)
+                    .is_some_and(|d| d.kind == ristretto_gc::FlatObjectKind::ReferenceArray))
+            && src_pos_i32 >= 0
+            && dst_pos_i32 >= 0
+            && len_i32 >= 0
+            && (src_pos_i32 as usize)
+                .checked_add(len_i32 as usize)
+                .is_some_and(|e| e <= src_len)
+            && (dst_pos_i32 as usize)
+                .checked_add(len_i32 as usize)
+                .is_some_and(|e| e <= dst_len)
+        {
+            if len_i32 > 0 {
+                // SAFETY: both are verified reference arrays of identical type (or dst is `Object[]`)
+                // with verified in-bounds ranges.
+                unsafe {
+                    ristretto_classloader::gc_object::flat_arraycopy_ref_raw(
+                        vm_ctx.gc,
+                        src_hdr,
+                        src_pos_i32 as usize,
+                        dst_hdr,
+                        dst_pos_i32 as usize,
+                        len_i32 as usize,
+                    );
+                }
+            }
+            handled = true;
+        }
+    }
+
+    if !handled {
+        // Fallback for narrowing reference array copies, bounds errors, or `ArrayStoreException`
+        // diagnostics, preserving exact HotSpot/Ristretto exception types and messages.
+        let src_val = if src_bits == 0 {
+            Value::Object(None)
+        } else {
+            Value::Object(GcObject::from_heap_ref_rooted(
+                vm_ctx.gc,
+                HeapRef(src_bits as usize as *mut ObjectHeader),
+            ))
+        };
+        let dst_val = if dst_bits == 0 {
+            Value::Object(None)
+        } else {
+            Value::Object(GcObject::from_heap_ref_rooted(
+                vm_ctx.gc,
+                HeapRef(dst_bits as usize as *mut ObjectHeader),
+            ))
+        };
+        let mut params = ristretto_types::Parameters::default();
+        params.push(src_val);
+        params.push(Value::Int(src_pos_i32));
+        params.push(dst_val);
+        params.push(Value::Int(dst_pos_i32));
+        params.push(Value::Int(len_i32));
+        let thread = vm_ctx.thread.clone();
+        if let Err(err) = ristretto_intrinsics::java::lang::system::arraycopy(thread, params) {
+            exceptions::record_error(jit_ctx, vm_ctx, bci, err);
+        }
+    }
+
+    if let Some(started) = profile_start {
+        let ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        crate::perf_profile::record_ffi_helper("jit_fast_arraycopy", ns);
+    }
 }
 
 extern "C" fn jit_fast_safepoint_poll(ctx: *mut FastJitContext) {

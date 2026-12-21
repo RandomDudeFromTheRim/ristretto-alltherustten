@@ -1081,15 +1081,31 @@ fn precount_method(
                 state.max_call_args = state.max_call_args.max(nargs);
             }
             _ => {
-                if let Some(target) = CallTarget::from_instruction(ins)
-                    && classify_intrinsic(
+                if let Some(target) = CallTarget::from_instruction(ins) {
+                    if let Some(intr) = classify_intrinsic(
                         constant_pool,
                         target,
                         inliner.is_object_init_noop(declaring_class_ptr),
                         isa.has_native_fma(),
-                    )
-                    .is_none()
-                {
+                    ) {
+                        if matches!(
+                            intr,
+                            super::KnownIntrinsic::SystemArraycopy
+                                | super::KnownIntrinsic::ThreadCurrentThread
+                                | super::KnownIntrinsic::SystemIdentityHashCode
+                                | super::KnownIntrinsic::ObjectHashCodeSpecial
+                        ) {
+                            state.has_unfolded_ic_slow = true;
+                            if is_hot {
+                                state.has_hot_unfolded_ic_slow = true;
+                            }
+                            if matches!(intr, super::KnownIntrinsic::SystemArraycopy) {
+                                // `System.arraycopy` roots `src` & `dst` on the shadow frame.
+                                self_max_call_args = self_max_call_args.max(2);
+                            }
+                        }
+                        continue;
+                    }
                     let (cp_idx, has_recv, kind_code) = call_target_info(target);
                     let is_tail_self_call = root_ret_type.as_ref().is_some_and(|ret| {
                         instructions

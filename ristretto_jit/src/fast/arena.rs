@@ -228,6 +228,9 @@ pub(crate) struct HelperDecls {
     exception_matches: HelperDecl,
     take_exception: HelperDecl,
     call_sync_intrinsic: HelperDecl,
+    current_thread_slow: HelperDecl,
+    identity_hash_slow: HelperDecl,
+    arraycopy_fast: HelperDecl,
     deopt_trap: HelperDecl,
     frem: HelperDecl,
     drem: HelperDecl,
@@ -391,6 +394,25 @@ impl HelperDecls {
             &[ptr, ptr, ptr],
             &[types::I64],
         )?;
+        let current_thread_slow = decl(symbols::CURRENT_THREAD_SLOW, &[ptr], &[types::I64])?;
+        let identity_hash_slow = decl(
+            symbols::IDENTITY_HASH_SLOW,
+            &[ptr, types::I64],
+            &[types::I32],
+        )?;
+        let arraycopy_fast = decl(
+            symbols::ARRAYCOPY_FAST,
+            &[
+                ptr,
+                types::I32,
+                types::I64,
+                types::I32,
+                types::I64,
+                types::I32,
+                types::I32,
+            ],
+            &[],
+        )?;
         let deopt_trap = decl(
             symbols::DEOPT_TRAP,
             &[ptr, types::I32, ptr, ptr, types::I32],
@@ -431,6 +453,9 @@ impl HelperDecls {
             exception_matches,
             take_exception,
             call_sync_intrinsic,
+            current_thread_slow,
+            identity_hash_slow,
+            arraycopy_fast,
             deopt_trap,
             frem,
             drem,
@@ -489,6 +514,9 @@ impl HelperDecls {
             athrow: self.athrow.import_into(func),
             exception_matches: self.exception_matches.import_into(func),
             take_exception: self.take_exception.import_into(func),
+            current_thread_slow: self.current_thread_slow.import_into(func),
+            identity_hash_slow: self.identity_hash_slow.import_into(func),
+            arraycopy_fast: self.arraycopy_fast.import_into(func),
             deopt_trap: self.deopt_trap.import_into(func),
             frem: self.frem.import_into(func),
             drem: self.drem.import_into(func),
@@ -771,6 +799,7 @@ mod tests {
             jit_stack_ptr: std::ptr::null_mut(),
             coop_budget: 0,
             coop_yield_pending: 0,
+            current_thread_obj: 0,
         };
         for (func, offset) in &functions {
             // SAFETY: `func` still retains `Arc<SharedJitArena>` keeping code pages RX.
