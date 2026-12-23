@@ -130,6 +130,22 @@ pub(crate) fn header_class_ref(gc: &GarbageCollector, href: HeapRef) -> Option<&
     unsafe { flat_header_class_ref(gc, href.0) }
 }
 
+/// Returns the owning `Arc<Class>` for a live flat object's type id.
+///
+/// Used only on the cold synchronous-dispatch fallback for unloadable receivers, where the
+/// shared receiver cache intentionally refuses to retain a strong class reference.
+#[inline]
+pub(crate) fn header_class_arc(gc: &GarbageCollector, href: HeapRef) -> Option<Arc<Class>> {
+    let tid = header_type_id(href);
+    gc.types()
+        .get(tid)?
+        .klass_owner
+        .as_ref()?
+        .clone()
+        .downcast::<Class>()
+        .ok()
+}
+
 /// Reads an instance field directly at `byte_offset` into a `Copy` [`FrameValue`].
 #[inline]
 #[must_use]

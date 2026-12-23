@@ -111,6 +111,60 @@ static RESUME_BOUNDARY_MAIN: [AtomicU64; RESUME_BOUNDARY_KINDS] =
 static ASYNC_OPCODE_COUNTS: [AtomicU64; 256] = [const { AtomicU64::new(0) }; 256];
 static ASYNC_OPCODE_MAIN: [AtomicU64; 256] = [const { AtomicU64::new(0) }; 256];
 
+/// Diagnostic outcome of a Register-VM invoke site while boot profiling is enabled.
+#[derive(Clone, Copy, Debug)]
+#[repr(usize)]
+pub enum RegInvokeOutcome {
+    IcHit = 0,
+    MissingMethodRef = 1,
+    Polymorphic = 2,
+    RecvNullNoIc = 3,
+    NoReceiverClass = 4,
+    StaticNotInitialized = 5,
+    SpecialNotSelected = 6,
+    DispatchMiss = 7,
+    IntrinsicSlowNotFast = 8,
+    CalleePolicyExit = 9,
+    CalleeUnlowerable = 10,
+    ParamCountMismatch = 11,
+    SyncRegFrameEntered = 12,
+    SyncIntrinsicFastHit = 13,
+    SyncIntrinsicFastMiss = 14,
+    ColdCallBoundary = 15,
+    SyncDispatchResolved = 16,
+}
+
+const REG_INVOKE_OUTCOMES: usize = 17;
+const REG_INVOKE_OUTCOME_NAMES: [&str; REG_INVOKE_OUTCOMES] = [
+    "ic_hit",
+    "missing_method_ref",
+    "polymorphic",
+    "recv_null_no_ic",
+    "no_receiver_class",
+    "static_not_initialized",
+    "special_not_selected",
+    "dispatch_miss",
+    "intrinsic_slow_not_fast",
+    "callee_policy_exit",
+    "callee_unlowerable",
+    "param_count_mismatch",
+    "sync_reg_frame_entered",
+    "sync_intrinsic_fast_hit",
+    "sync_intrinsic_fast_miss",
+    "cold_call_boundary",
+    "sync_dispatch_resolved",
+];
+static REG_INVOKE_OUTCOME_COUNTS: [AtomicU64; REG_INVOKE_OUTCOMES] =
+    [const { AtomicU64::new(0) }; REG_INVOKE_OUTCOMES];
+
+/// Counts one Register-VM invoke outcome. No-op unless boot profiling is enabled.
+#[inline]
+pub fn record_reg_invoke_outcome(outcome: RegInvokeOutcome) {
+    if enabled() {
+        REG_INVOKE_OUTCOME_COUNTS[outcome as usize].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 const SAMPLED_BUCKETS: usize = 3;
 const SAMPLE_EVERY: u64 = 16;
 const SAMPLED_NAMES: [&str; SAMPLED_BUCKETS] = [
@@ -733,6 +787,13 @@ pub fn write_snapshot(vm: &VM, path: &Path) -> std::io::Result<()> {
             main,
             all
         );
+    }
+    let _ = writeln!(out, "--- Register-VM invoke outcomes (boot profile only) ---");
+    for (name, count) in REG_INVOKE_OUTCOME_NAMES
+        .iter()
+        .zip(REG_INVOKE_OUTCOME_COUNTS.iter())
+    {
+        let _ = writeln!(out, "  {name:<32} {}", count.load(Ordering::Relaxed));
     }
     let _ = writeln!(
         out,

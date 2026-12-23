@@ -18,7 +18,31 @@ use std::time::Duration;
 
 /// Register finalizable instances when Object's constructor successfully completes.
 /// A subclass constructor may subsequently fail; that does not undo finalizability.
-#[intrinsic_method("java/lang/Object.<init>()V", Any)]
+pub fn init_fast<T: Thread + 'static>(
+    thread: &Arc<T>,
+    args: &[BorrowedValue<'_>],
+) -> Result<Option<BorrowedReturn>> {
+    let [BorrowedValue::Object(Some(reference))] = args else {
+        return Ok(None);
+    };
+    let vm = thread.vm()?;
+    if !vm.finalization_enabled() {
+        return Ok(Some(BorrowedReturn::Void));
+    }
+    let Some(class) = reference.class_ref() else {
+        return Ok(None);
+    };
+    if class.has_finalizer_fast() == Some(false) {
+        return Ok(Some(BorrowedReturn::Void));
+    }
+    Ok(None)
+}
+
+#[intrinsic_method(
+    "java/lang/Object.<init>()V",
+    Any,
+    fast_sync = init_fast
+)]
 pub async fn init<T: Thread + 'static>(
     thread: Arc<T>,
     mut parameters: Parameters,

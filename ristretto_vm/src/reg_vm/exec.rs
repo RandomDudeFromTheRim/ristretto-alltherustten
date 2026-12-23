@@ -22,7 +22,7 @@ use crate::{Frame, Result, VM};
 use ristretto_classfile::attributes::Instruction;
 use ristretto_classfile::{BaseType, MethodAccessFlags};
 use ristretto_classloader::gc_object::{flat_array_alloc_size, primitive_array_type_info};
-use ristretto_classloader::{Class, FastArrayAccess, FastRefStore, Method};
+use ristretto_classloader::{Class, FastArrayAccess, FastRefStore, Method, ResolvedMethod};
 use ristretto_gc::{
     GarbageCollector, HeapRef, TYPE_ID_CHAR_ARRAY, TYPE_ID_DOUBLE_ARRAY, TYPE_ID_FLOAT_ARRAY,
     TYPE_ID_INT_ARRAY, TYPE_ID_LONG_ARRAY, TYPE_ID_SHORT_ARRAY,
@@ -293,6 +293,40 @@ fn can_inline_call_in_reg_vm(
         }
     }
     true
+}
+
+/// Synchronously select a virtual/interface target when the shared ReceiverCache refused an
+/// unloadable receiver or was full. This retains no class references; the caller caches only
+/// when both receiver and target are non-unloadable.
+fn sync_select_virtual_target(
+    vm: &VM,
+    resolved: &crate::method_ref_cache::ResolvedMethodRef,
+    receiver_class: &Arc<Class>,
+) -> Option<(Arc<Class>, Arc<Method>, Option<IntrinsicMethod>)> {
+    if resolved.method.is_private() {
+        return Some((
+            resolved.declaring_class.clone(),
+            resolved.method.clone(),
+            resolved.intrinsic,
+        ));
+    }
+    let declared = ResolvedMethod {
+        declaring_class: resolved.declaring_class.clone(),
+        method: resolved.method.clone(),
+    };
+    let target = receiver_class.select_method(&declared).ok()?;
+    if target.method.is_static() || target.method.is_abstract() {
+        return None;
+    }
+    let intrinsic = vm
+        .method_registry()
+        .method(
+            target.declaring_class.name(),
+            target.method.name(),
+            target.method.descriptor(),
+        )
+        .copied();
+    Some((target.declaring_class, target.method, intrinsic))
 }
 
 /// Reconstructs one frame's canonical operand stack from its `SyncSlot` slice into `out`.
@@ -1852,6 +1886,7 @@ pub(crate) fn execute_reg_batch<const ACCOUNT: bool>(
 
                 // Check monomorphic per-site inline cache first (zero DashMap lookups on hit!).
                 let ic_cell = cur_cached.call_ics.get(site_usize);
+                let mut recv_href_opt = None;
                 let (recv_cls_ptr, recv_cls_opt) = match kind {
                     InvokeOpKind::Static => (0usize, None),
                     InvokeOpKind::Special => {
@@ -1863,6 +1898,9 @@ pub(crate) fn execute_reg_batch<const ACCOUNT: bool>(
                             if ic_cell.and_then(std::sync::OnceLock::get).is_some() {
                                 exit_fault!(NullPointerException(None).into());
                             }
+                            crate::boot_profile::record_reg_invoke_outcome(
+                                crate::boot_profile::RegInvokeOutcome::RecvNullNoIc,
+                            );
                             exit_async_cur!();
                         }
                         (0usize, None)
@@ -1878,6 +1916,9 @@ pub(crate) fn execute_reg_batch<const ACCOUNT: bool>(
                             if ic_cell.and_then(std::sync::OnceLock::get).is_some() {
                                 exit_fault!(NullPointerException(None).into());
                             }
+                            crate::boot_profile::record_reg_invoke_outcome(
+                                crate::boot_profile::RegInvokeOutcome::RecvNullNoIc,
+                            );
                             exit_async_cur!();
                         }
                         if !is_interpreted
@@ -1889,8 +1930,12 @@ pub(crate) fn execute_reg_batch<const ACCOUNT: bool>(
                             cs_prof.record_receiver(flat_fast::header_type_id(recv_href));
                         }
                         let Some(recv_cls) = flat_fast::header_class_ref(gc, recv_href) else {
+                            crate::boot_profile::record_reg_invoke_outcome(
+                                crate::boot_profile::RegInvokeOutcome::NoReceiverClass,
+                            );
                             exit_async_cur!();
                         };
+                        recv_href_opt = Some(recv_href);
                         (std::ptr::from_ref(recv_cls) as usize, Some(recv_cls))
                     }
                 };
@@ -1899,6 +1944,9 @@ pub(crate) fn execute_reg_batch<const ACCOUNT: bool>(
                     if let Some(ic) = ic_cell.and_then(std::sync::OnceLock::get)
                         && ic.receiver_class_ptr == recv_cls_ptr
                     {
+                        crate::boot_profile::record_reg_invoke_outcome(
+                            crate::boot_profile::RegInvokeOutcome::IcHit,
+                        );
                         (
                             ic.target_class.clone(),
                             ic.target_method.clone(),
@@ -1918,29 +1966,86 @@ pub(crate) fn execute_reg_batch<const ACCOUNT: bool>(
                             .and_then(|e| e.get(invoke_kind))
                             .cloned();
                         let Some(resolved) = resolved_opt else {
+                            crate::boot_profile::record_reg_invoke_outcome(
+                                crate::boot_profile::RegInvokeOutcome::MissingMethodRef,
+                            );
                             exit_async_cur!();
                         };
                         if resolved.is_polymorphic {
+                            crate::boot_profile::record_reg_invoke_outcome(
+                                crate::boot_profile::RegInvokeOutcome::Polymorphic,
+                            );
                             exit_async_cur!();
                         }
                         let target_opt: Option<(Arc<Class>, Arc<Method>, Option<IntrinsicMethod>)> =
                             match kind {
                                 InvokeOpKind::Static => {
-                                    matches!(resolved.declaring_class.is_initialized(), Ok(true))
-                                        .then(|| {
-                                            (
-                                                resolved.declaring_class.clone(),
-                                                resolved.method.clone(),
-                                                resolved.intrinsic,
-                                            )
-                                        })
+                                    if matches!(resolved.declaring_class.is_initialized(), Ok(true))
+                                    {
+                                        Some((
+                                            resolved.declaring_class.clone(),
+                                            resolved.method.clone(),
+                                            resolved.intrinsic,
+                                        ))
+                                    } else {
+                                        crate::boot_profile::record_reg_invoke_outcome(
+                                            crate::boot_profile::RegInvokeOutcome::StaticNotInitialized,
+                                        );
+                                        None
+                                    }
                                 }
-                                InvokeOpKind::Special => resolved
-                                    .special_target_fast()
-                                    .map(|t| (t.class.clone(), t.method.clone(), t.intrinsic)),
-                                InvokeOpKind::Virtual | InvokeOpKind::Interface => recv_cls_opt
-                                    .and_then(|recv_cls| resolved.dispatch.get_by_ref(recv_cls))
-                                    .map(|t| (t.class.clone(), t.method.clone(), t.intrinsic)),
+                                InvokeOpKind::Special => {
+                                    if let Some(target) = resolved.special_target_fast() {
+                                        Some((target.class.clone(), target.method.clone(), target.intrinsic))
+                                    } else {
+                                        let caller_class = cur_frame!().class.clone();
+                                        match resolved.select_special_ref(
+                                            &caller_class,
+                                            vm.method_registry(),
+                                        ) {
+                                            Ok(target) => {
+                                                crate::boot_profile::record_reg_invoke_outcome(
+                                                    crate::boot_profile::RegInvokeOutcome::SyncDispatchResolved,
+                                                );
+                                                Some((
+                                                    target.class.clone(),
+                                                    target.method.clone(),
+                                                    target.intrinsic,
+                                                ))
+                                            }
+                                            Err(_) => {
+                                                crate::boot_profile::record_reg_invoke_outcome(
+                                                    crate::boot_profile::RegInvokeOutcome::SpecialNotSelected,
+                                                );
+                                                None
+                                            }
+                                        }
+                                    }
+                                }
+                                InvokeOpKind::Virtual | InvokeOpKind::Interface => {
+                                    if let Some(target) = recv_cls_opt
+                                        .and_then(|recv_cls| resolved.dispatch.get_by_ref(recv_cls))
+                                    {
+                                        Some((target.class.clone(), target.method.clone(), target.intrinsic))
+                                    } else if let Some(resolved_target) = recv_href_opt
+                                        .and_then(|href| {
+                                            flat_fast::header_class_arc(gc, href)
+                                        })
+                                        .and_then(|recv_cls| {
+                                            sync_select_virtual_target(vm, &resolved, &recv_cls)
+                                        })
+                                    {
+                                        crate::boot_profile::record_reg_invoke_outcome(
+                                            crate::boot_profile::RegInvokeOutcome::SyncDispatchResolved,
+                                        );
+                                        Some(resolved_target)
+                                    } else {
+                                        crate::boot_profile::record_reg_invoke_outcome(
+                                            crate::boot_profile::RegInvokeOutcome::DispatchMiss,
+                                        );
+                                        None
+                                    }
+                                }
                             };
                         let Some((tc, tm, intr)) = target_opt else {
                             exit_async_cur!();
@@ -1955,7 +2060,9 @@ pub(crate) fn execute_reg_batch<const ACCOUNT: bool>(
                         } else {
                             None
                         };
-                        if let Some(cell) = ic_cell {
+                        let cacheable = recv_cls_opt.is_none_or(|class| !class.is_unloadable())
+                            && !tc.is_unloadable();
+                        if cacheable && let Some(cell) = ic_cell {
                             let _ = cell.set(RegCallIcTarget {
                                 receiver_class_ptr: recv_cls_ptr,
                                 target_class: tc.clone(),
@@ -1991,6 +2098,9 @@ pub(crate) fn execute_reg_batch<const ACCOUNT: bool>(
                     let slice = arg_vals.get(..arg_len).unwrap_or(&[]);
                     match flat_fast::try_call_fast_intrinsic_raw(gc, &thread_arc, try_fast, slice) {
                         Ok(Some(ret_fv)) => {
+                            crate::boot_profile::record_reg_invoke_outcome(
+                                crate::boot_profile::RegInvokeOutcome::SyncIntrinsicFastHit,
+                            );
                             if let Some(dst) = site_info.dst
                                 && let Some(slot) =
                                     stack.reg_window.regs.get_mut(cur_base + usize::from(dst))
@@ -2000,7 +2110,11 @@ pub(crate) fn execute_reg_batch<const ACCOUNT: bool>(
                             pc += 1;
                             continue;
                         }
-                        Ok(None) => {}
+                        Ok(None) => {
+                            crate::boot_profile::record_reg_invoke_outcome(
+                                crate::boot_profile::RegInvokeOutcome::SyncIntrinsicFastMiss,
+                            );
+                        }
                         Err(err) => {
                             exit_fault!(err);
                         }
@@ -2020,6 +2134,9 @@ pub(crate) fn execute_reg_batch<const ACCOUNT: bool>(
                     )
                     && callee_cached.program.param_local_slots.len() == arg_len
                 {
+                    crate::boot_profile::record_reg_invoke_outcome(
+                        crate::boot_profile::RegInvokeOutcome::SyncRegFrameEntered,
+                    );
                     ticks_remaining = ticks_remaining.saturating_sub(1);
                     if ticks_remaining == 0 {
                         materialize_to_java_stack(thread, vm, stack, pc, 0)?;
@@ -2095,6 +2212,9 @@ pub(crate) fn execute_reg_batch<const ACCOUNT: bool>(
 
                 // Cold call boundary: materialize Register-VM frames onto `JavaStack.entries` and
                 // delegate to `dispatch_method`.
+                crate::boot_profile::record_reg_invoke_outcome(
+                    crate::boot_profile::RegInvokeOutcome::ColdCallBoundary,
+                );
                 let has_return_type = site_info.has_return;
                 materialize_to_java_stack(thread, vm, stack, pc, 0)?;
                 return Ok(RegBatchOutcome::Exit(BatchExit::Complete(
