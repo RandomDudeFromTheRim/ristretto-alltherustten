@@ -310,7 +310,13 @@ mod tests {
         let mut required_methods = vec![
             "java/lang/Object.<init>()V".to_string(),
             "jdk/internal/module/ModuleBootstrap.boot()Ljava/lang/ModuleLayer;".to_string(),
+            // Ristretto intrinsics for JDK methods that are not declared native in every
+            // supported runtime (and the guarded getClassLoader fast path added in Wave 16).
+            "java/lang/Class.getClassLoader()Ljava/lang/ClassLoader;".to_string(),
         ];
+        if version_major > JAVA_8.java() {
+            required_methods.push("java/lang/Thread.onSpinWait()V".to_string());
+        }
 
         if version_major >= JAVA_11.java() {
             // This Java fallback needs the primitive zero value supplied by the compiled
