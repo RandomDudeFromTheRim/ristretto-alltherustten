@@ -25,9 +25,13 @@ pub enum BootBucket {
     InvokeSlow = 3,
     InvokeResolve = 4,
     InvokeDispatch = 5,
+    ExecPrelude = 6,
+    AsyncInterpreter = 7,
+    InterpreterSafepoint = 8,
+    InterpreterDispatch = 9,
 }
 
-const BUCKETS: usize = 6;
+const BUCKETS: usize = 10;
 const NAMES: [&str; BUCKETS] = [
     "jit_compile",
     "interpreter",
@@ -35,6 +39,49 @@ const NAMES: [&str; BUCKETS] = [
     "invoke_slow",
     "invoke_resolve",
     "invoke_dispatch",
+    "exec_prelude",
+    "async_interpreter",
+    "interp_safepoint",
+    "interp_dispatch",
+];
+
+/// Non-exclusive tallies describing why `jit_fast_invoke_slow` was entered and which path it
+/// resolved. Only updated when the opt-in boot profile is enabled.
+#[derive(Clone, Copy, Debug)]
+#[repr(usize)]
+pub enum InvokeSlowReason {
+    SlowEntry = 0,
+    NoIcSlot = 1,
+    IcStateUnresolved = 2,
+    IcStatePolymorphicMiss = 3,
+    IcStateMegamorphicMiss = 4,
+    IcStateMhSiteMiss = 5,
+    IcStateVarHandleMiss = 6,
+    IcStateOther = 7,
+    KindInterface = 8,
+    KindVirtual = 9,
+    MhInvokeExactOrBasic = 10,
+    MhSpeciesLll = 11,
+    ColdUncompiledTarget = 12,
+    InvokeDynamicSlow = 13,
+}
+
+const INVOKE_REASONS: usize = 14;
+const INVOKE_REASON_NAMES: [&str; INVOKE_REASONS] = [
+    "slow_entries",
+    "no_ic_slot",
+    "ic_state_unresolved",
+    "ic_state_polymorphic_miss",
+    "ic_state_megamorphic_miss",
+    "ic_state_mh_site_miss",
+    "ic_state_varhandle_miss",
+    "ic_state_other",
+    "kind_invokeinterface",
+    "kind_invokevirtual",
+    "mh_invoke_exact_or_basic",
+    "mh_species_lll",
+    "cold_uncompiled_target",
+    "invokedynamic_slow_entries",
 ];
 
 static ENABLED: OnceLock<bool> = OnceLock::new();
@@ -45,6 +92,7 @@ static ENTERS: [AtomicU64; BUCKETS] = [const { AtomicU64::new(0) }; BUCKETS];
 static NATIVE_NS: AtomicU64 = AtomicU64::new(0);
 static NATIVE_MAIN_NS: AtomicU64 = AtomicU64::new(0);
 static NATIVE_CALLS: AtomicU64 = AtomicU64::new(0);
+static INVOKE_REASON_COUNTS: [AtomicU64; INVOKE_REASONS] = [const { AtomicU64::new(0) }; INVOKE_REASONS];
 
 #[derive(Debug)]
 struct ThreadState {
@@ -91,6 +139,14 @@ pub fn elapsed_ns() -> u64 {
     START
         .get()
         .map_or(0, |start| u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX))
+}
+
+/// Records one non-exclusive slow-invoke entry reason. No-op unless boot profiling is enabled.
+#[inline]
+pub fn record_invoke_slow_reason(reason: InvokeSlowReason) {
+    if enabled() {
+        INVOKE_REASON_COUNTS[reason as usize].fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 fn add_time(bucket: usize, elapsed_ns: u64, is_main: bool) {
@@ -144,6 +200,20 @@ pub fn enter(bucket: BootBucket) -> Option<BootScope> {
         state.since = now;
         Some(BootScope { previous })
     })
+}
+
+/// Returns the innermost active synchronous boot-profile bucket on this thread.
+///
+/// Async dispatch instrumentation only enters its thread-local scopes when the existing
+/// `invoke_dispatch` scope is active; this keeps the additional scopes confined to the
+/// current-thread `block_on` path that established the outer scope.
+#[inline]
+#[must_use]
+pub fn current_bucket() -> Option<usize> {
+    if !enabled() {
+        return None;
+    }
+    THREAD.with(|cell| cell.borrow().current)
 }
 
 /// Starts an inclusive timer that may span an `.await`.
@@ -215,6 +285,20 @@ pub fn write_snapshot(vm: &VM, path: &Path) -> std::io::Result<()> {
         NATIVE_NS.load(Ordering::Relaxed) as f64 / 1.0e6,
         NATIVE_MAIN_NS.load(Ordering::Relaxed) as f64 / 1.0e6
     );
+    let _ = writeln!(
+        out,
+        "--- jit_fast_invoke_slow entry reasons (cumulative all-thread counts, non-exclusive) ---"
+    );
+    for (name, count) in INVOKE_REASON_NAMES
+        .iter()
+        .zip(INVOKE_REASON_COUNTS.iter())
+    {
+        let _ = writeln!(
+            out,
+            "  {name:<32} {}",
+            count.load(Ordering::Relaxed)
+        );
+    }
     let metrics = vm.metrics();
     let _ = writeln!(
         out,

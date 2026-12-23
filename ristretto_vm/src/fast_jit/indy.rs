@@ -39,6 +39,11 @@ pub(super) extern "C" fn jit_fast_invokedynamic_slow(
         ctx,
         "jit_fast_invokedynamic_slow",
         std::panic::AssertUnwindSafe(|| {
+            if crate::boot_profile::enabled() {
+                crate::boot_profile::record_invoke_slow_reason(
+                    crate::boot_profile::InvokeSlowReason::InvokeDynamicSlow,
+                );
+            }
             // SAFETY: JIT passes the live `FastJitContext` pinned on the stack of `execute_fast`.
             let (jit_ctx, vm_ctx) = unsafe { ctx_and_vm(ctx) };
             // SAFETY: `ic_ptr` points to a pinned `IndyIc` owned by the compiled function's IC table.

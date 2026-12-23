@@ -510,6 +510,13 @@ impl Thread {
         if !crate::native_stack::in_compiled_stack() {
             self.check_native_stack(class, method)?;
         }
+        let boot_invoke_dispatch = crate::boot_profile::current_bucket()
+            == Some(crate::boot_profile::BootBucket::InvokeDispatch as usize);
+        let boot_prelude = if boot_invoke_dispatch {
+            crate::boot_profile::enter(crate::boot_profile::BootBucket::ExecPrelude)
+        } else {
+            None
+        };
         let parameters = process_values(self, parameters).await?;
         let base_depth = self.stack.read().entries.len();
         let mut boundary = ExecutionBoundary {
@@ -529,8 +536,18 @@ impl Thread {
             has_return_type: false,
         };
 
-        let result = match self.dispatch_method(call, None).await {
-            Ok(DispatchResult::FramePushed) => self.run_interpreter(base_depth).await,
+        let dispatch_result = self.dispatch_method(call, None).await;
+        drop(boot_prelude);
+        let result = match dispatch_result {
+            Ok(DispatchResult::FramePushed) => {
+                if boot_invoke_dispatch {
+                    let _boot_async =
+                        crate::boot_profile::enter(crate::boot_profile::BootBucket::AsyncInterpreter);
+                    self.run_interpreter(base_depth).await
+                } else {
+                    self.run_interpreter(base_depth).await
+                }
+            }
             Ok(DispatchResult::Completed(value)) => Ok(value),
             Err(error) => Err(error),
         };
@@ -1524,7 +1541,16 @@ impl Thread {
     )]
     pub(super) async fn run_interpreter(&self, base_depth: usize) -> Result<Option<Value>> {
         loop {
-            if self.service_safepoints(base_depth).await? {
+            let boot_safepoint = if crate::boot_profile::current_bucket()
+                == Some(crate::boot_profile::BootBucket::AsyncInterpreter as usize)
+            {
+                crate::boot_profile::enter(crate::boot_profile::BootBucket::InterpreterSafepoint)
+            } else {
+                None
+            };
+            let serviced = self.service_safepoints(base_depth).await?;
+            drop(boot_safepoint);
+            if serviced {
                 continue;
             }
             // Keep `Arc<VM>` tightly scoped so suspended daemon threads never hold a strong VM
@@ -1588,7 +1614,16 @@ impl Thread {
                 let vm = self.vm()?;
                 self.run_sync_interpreter(&vm, base_depth)
             };
-            if self.service_safepoints(base_depth).await? {
+            let boot_safepoint = if crate::boot_profile::current_bucket()
+                == Some(crate::boot_profile::BootBucket::AsyncInterpreter as usize)
+            {
+                crate::boot_profile::enter(crate::boot_profile::BootBucket::InterpreterSafepoint)
+            } else {
+                None
+            };
+            let serviced = self.service_safepoints(base_depth).await?;
+            drop(boot_safepoint);
+            if serviced {
                 continue;
             }
             let boundary = match batch {
@@ -1598,7 +1633,21 @@ impl Thread {
                 }
                 Ok(InterpreterExit::Boundary(BatchExit::Complete(ExecutionResult::Call(call)))) => {
                     let has_return_type = call.has_return_type;
-                    match self.dispatch_method_from_stack(call).await {
+                    let dispatch_result = {
+                        let boot_dispatch = if crate::boot_profile::current_bucket()
+                            == Some(crate::boot_profile::BootBucket::AsyncInterpreter as usize)
+                        {
+                            crate::boot_profile::enter(
+                                crate::boot_profile::BootBucket::InterpreterDispatch,
+                            )
+                        } else {
+                            None
+                        };
+                        let result = self.dispatch_method_from_stack(call).await;
+                        drop(boot_dispatch);
+                        result
+                    };
+                    match dispatch_result {
                         Ok(DispatchResult::FramePushed) => {}
                         Ok(DispatchResult::Completed(value)) => {
                             if let Err(error) = self.complete_top_call(value, has_return_type) {
@@ -1718,11 +1767,20 @@ impl Thread {
                 }
             };
             let mut active = self.active_frame()?;
-            let result = match active.frame.resume_batch(&mut active.state, boundary).await {
+            let result = {
+                let boot_dispatch = if crate::boot_profile::current_bucket()
+                    == Some(crate::boot_profile::BootBucket::AsyncInterpreter as usize)
+                {
+                    crate::boot_profile::enter(crate::boot_profile::BootBucket::InterpreterDispatch)
+                } else {
+                    None
+                };
+                let result = match active.frame.resume_batch(&mut active.state, boundary).await {
                 Ok(ExecutionResult::Continue) => Ok(None),
                 Ok(ExecutionResult::Call(call)) => {
                     let has_return_type = call.has_return_type;
-                    match self.dispatch_method_from_active(call, &mut active).await {
+                    let dispatch_result = self.dispatch_method_from_active(call, &mut active).await;
+                    match dispatch_result {
                         Ok(DispatchResult::FramePushed) => Ok(None),
                         Ok(DispatchResult::Completed(value)) => active
                             .frame
@@ -1739,6 +1797,9 @@ impl Thread {
                     ));
                 }
                 Err(error) => Err((error, true)),
+                };
+                drop(boot_dispatch);
+                result
             };
             if let Err((crate::Error::ContinuationYield, _)) = &result {
                 active

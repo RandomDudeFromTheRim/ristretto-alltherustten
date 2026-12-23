@@ -5,6 +5,7 @@ use super::{
     with_fast_jit_stack,
 };
 use crate::Error::InternalError;
+use crate::boot_profile::InvokeSlowReason;
 use crate::instruction::method_resolver::resolve_method_ref_for_class_file;
 use crate::instruction::{select_interface_target_for_thread, select_virtual_target_for_thread};
 use crate::intrinsic_methods::IntrinsicMethod;
@@ -336,6 +337,30 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                 }
             };
 
+            if crate::boot_profile::enabled() {
+                crate::boot_profile::record_invoke_slow_reason(InvokeSlowReason::SlowEntry);
+                let ic_state = ic_opt.map_or(u32::MAX, |ic| ic.state.load(Ordering::Relaxed));
+                let state_reason = match ic_state {
+                    u32::MAX => InvokeSlowReason::NoIcSlot,
+                    CallIc::UNRESOLVED => InvokeSlowReason::IcStateUnresolved,
+                    CallIc::POLYMORPHIC_FAST => InvokeSlowReason::IcStatePolymorphicMiss,
+                    CallIc::MEGAMORPHIC => InvokeSlowReason::IcStateMegamorphicMiss,
+                    CallIc::MH_SITE_FAST => InvokeSlowReason::IcStateMhSiteMiss,
+                    CallIc::VARHANDLE_FAST | CallIc::VARHANDLE_CHECKED => {
+                        InvokeSlowReason::IcStateVarHandleMiss
+                    }
+                    _ => InvokeSlowReason::IcStateOther,
+                };
+                crate::boot_profile::record_invoke_slow_reason(state_reason);
+                if matches!(invoke_kind, InvokeKind::Interface) {
+                    crate::boot_profile::record_invoke_slow_reason(
+                        InvokeSlowReason::KindInterface,
+                    );
+                } else if matches!(invoke_kind, InvokeKind::Virtual) {
+                    crate::boot_profile::record_invoke_slow_reason(InvokeSlowReason::KindVirtual);
+                }
+            }
+
             // Identify the active root compiled method (and current logical method if inside an
             // inlined frame) from `FastShadowFrame` so Tier-2 profiling accumulates exact receiver
             // `type_id`s per `(method_ptr, bci)` and can promote hot callers with populated PICs.
@@ -463,6 +488,24 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                         }
                         (parameters, param_types, ret_type, recv_tid)
                     };
+                    if crate::boot_profile::enabled()
+                        && resolved.is_polymorphic
+                        && resolved.declaring_class.name() == "java/lang/invoke/MethodHandle"
+                        && matches!(resolved.method.name(), "invokeExact" | "invokeBasic")
+                    {
+                        crate::boot_profile::record_invoke_slow_reason(
+                            InvokeSlowReason::MhInvokeExactOrBasic,
+                        );
+                        if let Some(Value::Object(Some(obj))) = parameters.first()
+                            && obj.object_class().is_ok_and(|class| {
+                                class.name() == "java/lang/invoke/BoundMethodHandle$Species_LLL"
+                            })
+                        {
+                            crate::boot_profile::record_invoke_slow_reason(
+                                InvokeSlowReason::MhSpeciesLll,
+                            );
+                        }
+                    }
 
                     let (target_class, target_method, intrinsic) = match invoke_kind {
                         InvokeKind::Static => {
@@ -635,24 +678,26 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                     // Reuse an already-compiled fast callee immediately without re-entering the
                     // interpreter, while letting cold callees warm up under `compile_fast`'s tiered
                     // invocation threshold instead of eagerly compiling the entire transitive JDK.
-                    if direct_jit_eligible
-                        && let Some(c) = vm.compiler()
-                        && let Some(callee_fn) = c.lookup_fast_compiled(&target_method)
-                    {
-                        if target_class.name().starts_with("jdk/incubator/vector/")
-                            || target_class.name() == "jdk/internal/vm/vector/VectorSupport"
-                        {
-                            refresh_vector_type_ids(&vm, &gc).await;
+                    if direct_jit_eligible && let Some(c) = vm.compiler() {
+                        if let Some(callee_fn) = c.lookup_fast_compiled(&target_method) {
+                            if target_class.name().starts_with("jdk/incubator/vector/")
+                                || target_class.name() == "jdk/internal/vm/vector/VectorSupport"
+                            {
+                                refresh_vector_type_ids(&vm, &gc).await;
+                            }
+                            return Ok::<_, crate::Error>(InvokeSlowOutcome::FastDirect {
+                                callee_fn,
+                                target_class,
+                                target_method,
+                                parameters,
+                                recv_tid,
+                                cache_in_ic: cache_target_in_ic,
+                                devirtualizable,
+                            });
                         }
-                        return Ok::<_, crate::Error>(InvokeSlowOutcome::FastDirect {
-                            callee_fn,
-                            target_class,
-                            target_method,
-                            parameters,
-                            recv_tid,
-                            cache_in_ic: cache_target_in_ic,
-                            devirtualizable,
-                        });
+                        crate::boot_profile::record_invoke_slow_reason(
+                            InvokeSlowReason::ColdUncompiledTarget,
+                        );
                     }
 
                     // Execute via normal VM dispatch (tiered compilation/interpreter, intrinsics,
