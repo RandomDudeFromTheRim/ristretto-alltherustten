@@ -49,6 +49,9 @@ pub(crate) struct AllocRefEntry {
     pub(crate) ref_array: OnceLock<(u32, Arc<Class>)>,
     /// Resolved target metadata for synchronous `checkcast` and `instanceof` fast paths.
     pub(crate) type_check: OnceLock<CachedTypeCheck>,
+    /// Resolved target class for allocation-free synchronous subtype checks (interfaces,
+    /// non-final classes, and covariant reference arrays).
+    pub(crate) type_check_class: OnceLock<Arc<Class>>,
 }
 
 impl AllocRefEntry {
@@ -73,6 +76,11 @@ impl AllocRefEntry {
         }
         if let Some(CachedTypeCheck::ExactClass { type_id, .. }) = self.type_check.get()
             && unloaded_type_ids.contains(type_id)
+        {
+            return true;
+        }
+        if let Some(class) = self.type_check_class.get()
+            && unloaded_class_ptrs.contains(&(Arc::as_ptr(class) as usize))
         {
             return true;
         }

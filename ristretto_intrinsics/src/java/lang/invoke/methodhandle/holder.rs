@@ -1,5 +1,7 @@
 use super::dispatch::{call_method_handle_target, is_same_or_subclass_of, method_type_descriptor};
-use super::lambda_form::{get_object_class_name, interpret_lambda_form};
+use super::lambda_form::{
+    get_object_class_name, interpret_lambda_form, interpret_lambda_form_slice,
+};
 use crate::java::lang::class::get_class_name;
 use crate::java::lang::invoke::methodhandlenatives::MemberNameFlags;
 use crate::mh_profile::{self, Phase};
@@ -46,24 +48,46 @@ pub(super) fn method_handle_return_class(method_handle: &Value) -> Result<Option
 /// Checks if a class is a Holder class or similar class used for `LambdaForm` entry points.
 /// These classes have dynamically generated methods that don't have real bytecode.
 pub(super) fn is_holder_class(class_name: &str) -> bool {
-    // Class names may be in either format: java.lang.invoke.X or java/lang/invoke/X
-    let normalized = class_name.replace('.', "/");
+    // Class names may be in either format: java.lang.invoke.X or java/lang/invoke/X. Compare
+    // against the canonical slash-form names without allocating a normalized copy per call.
+    fn equal_normalized(actual: &str, canonical: &str) -> bool {
+        actual.len() == canonical.len()
+            && actual.bytes().zip(canonical.bytes()).all(|(actual, expected)| {
+                actual == expected || (actual == b'.' && expected == b'/')
+            })
+    }
+    fn starts_with_normalized(actual: &str, canonical: &str) -> bool {
+        actual.len() >= canonical.len()
+            && actual
+                .as_bytes()
+                .get(..canonical.len())
+                .is_some_and(|prefix| {
+                    prefix
+                        .iter()
+                        .zip(canonical.bytes())
+                        .all(|(actual, expected)| {
+                            *actual == expected || (*actual == b'.' && expected == b'/')
+                        })
+                })
+    }
 
     // Exact matches
-    if matches!(
-        normalized.as_str(),
-        "java/lang/invoke/DirectMethodHandle$Holder"
-            | "java/lang/invoke/DelegatingMethodHandle$Holder"
-            | "java/lang/invoke/Invokers$Holder"
-            | "java/lang/invoke/LambdaForm$Holder"
-            | "java/lang/invoke/VarHandleGuards"
-    ) {
+    if [
+        "java/lang/invoke/DirectMethodHandle$Holder",
+        "java/lang/invoke/DelegatingMethodHandle$Holder",
+        "java/lang/invoke/Invokers$Holder",
+        "java/lang/invoke/LambdaForm$Holder",
+        "java/lang/invoke/VarHandleGuards",
+    ]
+    .iter()
+    .any(|canonical| equal_normalized(class_name, canonical))
+    {
         return true;
     }
 
     // Pattern matches for dynamically generated LambdaForm classes
     // These include LambdaForm$MH, LambdaForm$DMH, LambdaForm$BMH, etc.
-    if normalized.starts_with("java/lang/invoke/LambdaForm$") {
+    if starts_with_normalized(class_name, "java/lang/invoke/LambdaForm$") {
         return true;
     }
 
@@ -313,13 +337,14 @@ async fn dispatch_holder_method_internal<T: Thread + 'static>(
     };
 
     if let Some(form) = form_opt {
-        // Build input args: [MethodHandle, ...remaining_arguments]
-        let mut input_args = Vec::with_capacity(arguments.len() + 1);
-        input_args.push(method_handle.clone());
-        input_args.extend(arguments.clone());
+        // Reuse the owned argument vector for [MethodHandle, ...remaining_arguments] instead of
+        // allocating a second vector and cloning every argument. Restore it if interpretation
+        // falls through to the direct-member fallback.
+        arguments.insert(0, method_handle.clone());
 
         let mh_lambda = mh_profile::enter(Phase::HolderLambdaForm);
-        let lambda_result = interpret_lambda_form(thread.clone(), &form, input_args).await;
+        let lambda_result = interpret_lambda_form_slice(thread.clone(), &form, &arguments).await;
+        let _ = arguments.remove(0);
         drop(mh_lambda);
         match lambda_result {
             Ok(result) => {

@@ -13,6 +13,7 @@ pub(crate) mod ir;
 pub(crate) mod lower;
 
 use crate::VM;
+use crate::Result;
 use crate::field_ref_cache::FieldRefEntry;
 use crate::flat_fast::AllocRefEntry;
 use crate::intrinsic_methods::IntrinsicMethod;
@@ -23,7 +24,7 @@ use ahash::RandomState;
 use dashmap::DashMap;
 pub(crate) use exec::{RegBatchOutcome, execute_reg_batch};
 pub(crate) use ir::RegProgram;
-use ristretto_classloader::{Class, Method};
+use ristretto_classloader::{Class, ClassHeapValue, Method};
 use ristretto_gc::ObjectHeader;
 use std::sync::{Arc, OnceLock};
 
@@ -35,6 +36,9 @@ pub(crate) struct CachedRegMethod {
     pub(crate) method_refs: Arc<ClassReferences<MethodRefEntry>>,
     pub(crate) field_refs: Arc<ClassReferences<FieldRefEntry>>,
     pub(crate) alloc_refs: Arc<ClassReferences<AllocRefEntry>>,
+    /// Resolved `ldc` reference constants for this exact class-file version.
+    pub(crate) resolved_constants:
+        Arc<ClassReferences<OnceLock<Result<ClassHeapValue, ClassHeapValue>>>>,
     /// Per-call-site monomorphic inline cache (`call_ics.len() == program.call_sites.len()`).
     pub(crate) call_ics: Box<[OnceLock<RegCallIcTarget>]>,
 }
@@ -88,6 +92,7 @@ impl RegVmCache {
                 && !cached.method_refs.is_invalidated()
                 && !cached.field_refs.is_invalidated()
                 && !cached.alloc_refs.is_invalidated()
+                && !cached.resolved_constants.is_invalidated()
             {
                 return Some(Arc::clone(cached));
             }
@@ -105,6 +110,7 @@ impl RegVmCache {
             let method_refs = vm.method_ref_cache().for_class_file(class, cf_opt);
             let field_refs = vm.field_ref_cache().for_class_file(class, cf_opt);
             let alloc_refs = vm.alloc_ref_cache().for_class_file(class, cf_opt);
+            let resolved_constants = vm.resolved_constants.for_class_file(class, cf_opt);
             let mut ics = Vec::with_capacity(program.call_sites.len());
             for _ in 0..program.call_sites.len() {
                 ics.push(OnceLock::new());
@@ -114,6 +120,7 @@ impl RegVmCache {
                 method_refs,
                 field_refs,
                 alloc_refs,
+                resolved_constants,
                 call_ics: ics.into_boxed_slice(),
             })
         });

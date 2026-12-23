@@ -353,6 +353,7 @@ fn cache_type_check(
     let Some(entry) = entries.get(class_index) else {
         return;
     };
+    let _ = entry.type_check_class.set(target.clone());
     if entry.type_check.get().is_some() {
         return;
     }

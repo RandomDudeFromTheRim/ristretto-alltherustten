@@ -572,7 +572,7 @@ pub(super) async fn resolve_dynamic_constant_in_class_file(
 }
 
 /// Publish a dynamic constant or method handle (including linkage failures) once per CP entry.
-async fn cached_constant<F: Future<Output = Result<Value>>>(
+pub(crate) async fn cached_constant<F: Future<Output = Result<Value>>>(
     thread: &Arc<Thread>,
     caller: &Arc<Class>,
     class_file: Option<&Arc<ristretto_classfile::ClassFile<'static>>>,

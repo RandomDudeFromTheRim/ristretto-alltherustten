@@ -8,7 +8,8 @@ use ristretto_classloader::Value;
 use ristretto_macros::async_method;
 use ristretto_types::Error::InternalError;
 use ristretto_types::{JavaObject, Parameters, Result, Thread};
-use std::sync::Arc;
+use ahash::AHashMap;
+use std::sync::{Arc, OnceLock, RwLock};
 
 /// Interpret a `LambdaForm` by executing its names array.
 /// This is an alternative to dispatching through Holder methods, which avoids the argument layout
@@ -19,22 +20,36 @@ pub(super) async fn interpret_lambda_form<T: Thread + 'static>(
     form: &Value,
     input_args: Vec<Value>,
 ) -> Result<Value> {
+    interpret_lambda_form_slice(thread, form, &input_args).await
+}
+
+pub(super) async fn interpret_lambda_form_slice<T: Thread + 'static>(
+    thread: Arc<T>,
+    form: &Value,
+    input_args: &[Value],
+) -> Result<Value> {
     mh_profile::count_entry(mh_profile::COUNT_LAMBDA_FORM_ENTRY);
     let mh_header = mh_profile::enter(Phase::LambdaHeader);
-    let (arity, result_index, names_elements) = {
+    let (arity, result_index, names, names_len) = {
         let form_ref = form.as_object_ref()?;
         let arity = usize::try_from(form_ref.value("arity")?.as_i32()?)?;
         let result_index = form_ref.value("result")?.as_i32()?;
         let names = form_ref.value("names")?;
-        let names_elements = get_object_array_elements(&names)?;
-        (arity, result_index, names_elements)
+        let names_len = {
+            let guard = names.as_reference()?;
+            let ristretto_classloader::FlatReference::Array(array) = &*guard else {
+                return Err(InternalError("LambdaForm names must be a reference array".into()));
+            };
+            array.len()
+        };
+        (arity, result_index, names, names_len)
     };
 
     // Create the values array initialized with input arguments
-    let mut values: Vec<Value> = Vec::with_capacity(names_elements.len());
+    let mut values: Vec<Value> = Vec::with_capacity(names_len);
 
     // First `arity` entries are the input arguments
-    for (i, arg) in input_args.into_iter().enumerate() {
+    for (i, arg) in input_args.iter().cloned().enumerate() {
         if i >= arity {
             break;
         }
@@ -49,13 +64,20 @@ pub(super) async fn interpret_lambda_form<T: Thread + 'static>(
 
     // Execute each Name beyond the input parameters
     let mh_loop = mh_profile::enter(Phase::LambdaNameLoop);
-    for name in names_elements.iter().skip(arity) {
+    for index in arity..names_len {
+        let name = {
+            let guard = names.as_reference()?;
+            let ristretto_classloader::FlatReference::Array(array) = &*guard else {
+                return Err(InternalError("LambdaForm names must be a reference array".into()));
+            };
+            array.get(index).unwrap_or(Value::Object(None))
+        };
         if name.is_null() {
             values.push(Value::Object(None));
             continue;
         }
 
-        let result = match interpret_name(thread.clone(), name, &values).await {
+        let result = match interpret_name(thread.clone(), &name, &values).await {
             Ok(v) => v,
             Err(e) => {
                 return Err(e);
@@ -122,7 +144,7 @@ async fn interpret_name<T: Thread + 'static>(
 
         let member = function_ref.value("member")?;
         let resolved_handle = function_ref.value("resolvedHandle").ok();
-        let param_is_primitive = named_function_param_is_primitive(
+    let param_is_primitive = named_function_param_is_primitive_cached(
             &function,
             &member,
             resolved_handle.as_ref(),
@@ -375,6 +397,58 @@ pub(super) fn named_function_param_is_primitive(
     }
 
     None
+}
+
+/// Process-wide cache of a NamedFunction's per-parameter primitive flags.
+///
+/// The result depends only on the immutable `function` object and, for the IDENTITY fallback,
+/// the Name's type value. Both are keyed by object identity (or a tagged scalar value).
+static NAMED_FUNCTION_PARAM_CACHE: OnceLock<RwLock<AHashMap<(u64, u64), Arc<[bool]>>>> =
+    OnceLock::new();
+
+fn named_function_key(value: &Value) -> u64 {
+    match value {
+        Value::Object(Some(obj)) => {
+            let id = obj.identity().to_i64();
+            u64::from_ne_bytes(id.to_ne_bytes())
+        }
+        Value::Object(None) => 0,
+        Value::Int(v) => 0x8000_0000_0000_0000 | u64::from(*v as u32),
+        Value::Long(v) => 0x9000_0000_0000_0000 | u64::from_ne_bytes(v.to_ne_bytes()),
+        Value::Float(v) => 0xA000_0000_0000_0000 | u64::from(v.to_bits()),
+        Value::Double(v) => 0xB000_0000_0000_0000 | v.to_bits(),
+        Value::Unused => u64::MAX,
+    }
+}
+
+fn named_function_param_is_primitive_cached(
+    function: &Value,
+    member: &Value,
+    resolved_handle: Option<&Value>,
+    intrinsic_name: Option<&str>,
+    name_type: Option<&Value>,
+) -> Option<Arc<[bool]>> {
+    let key = (
+        named_function_key(function),
+        name_type.map_or(0, named_function_key),
+    );
+    let cache = NAMED_FUNCTION_PARAM_CACHE.get_or_init(|| RwLock::new(AHashMap::new()));
+    if let Some(hit) = cache
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&key)
+        .cloned()
+    {
+        return Some(hit);
+    }
+    let computed =
+        named_function_param_is_primitive(function, member, resolved_handle, intrinsic_name, name_type)?;
+    let computed: Arc<[bool]> = computed.into();
+    cache
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(key, Arc::clone(&computed));
+    Some(computed)
 }
 
 /// Check if a `BasicType` value indicates a primitive type (`I_TYPE`=1..=`D_TYPE`=4).

@@ -693,8 +693,21 @@ pub(crate) fn execute_reg_batch<const ACCOUNT: bool>(
                 rset!(dst, FrameValue::Object(HeapRef::NULL));
                 pc += 1;
             }
-            RegOp::Ldc { .. } => {
-                exit_async_cur!();
+            RegOp::Ldc { dst, cp, .. } => {
+                let cached = cur_frame!()
+                    .cached
+                    .resolved_constants
+                    .get(cp)
+                    .and_then(std::sync::OnceLock::get)
+                    .and_then(|entry| entry.as_ref().ok())
+                    .and_then(ristretto_classloader::ClassHeapValue::to_value);
+                if let Some(value) = cached {
+                    let value = FrameValue::from_value(&value);
+                    rset!(dst, value);
+                    pc += 1;
+                } else {
+                    exit_async_cur!();
+                }
             }
 
             // --- Integer ALU ---
@@ -1755,25 +1768,30 @@ pub(crate) fn execute_reg_batch<const ACCOUNT: bool>(
                 let href = expect_obj(rget!(obj))?;
                 if href.is_null() {
                     pc += 1;
-                } else if let Some(&check) = cur_cached
-                    .alloc_refs
-                    .get(cp)
-                    .and_then(|e| e.type_check.get())
-                {
-                    let matched = match check {
-                        flat_fast::CachedTypeCheck::AnyObject => true,
-                        flat_fast::CachedTypeCheck::PrimitiveArray(tid)
-                        | flat_fast::CachedTypeCheck::ExactClass { type_id: tid, .. } => {
-                            flat_fast::header_type_id(href) == tid
-                        }
-                    };
+                } else {
+                    let entry = cur_cached.alloc_refs.get(cp);
+                    let matched = entry
+                        .and_then(|entry| entry.type_check.get().copied())
+                        .is_some_and(|check| match check {
+                            flat_fast::CachedTypeCheck::AnyObject => true,
+                            flat_fast::CachedTypeCheck::PrimitiveArray(tid)
+                            | flat_fast::CachedTypeCheck::ExactClass { type_id: tid, .. } => {
+                                flat_fast::header_type_id(href) == tid
+                            }
+                        })
+                        || entry
+                            .and_then(|entry| entry.type_check_class.get())
+                            .and_then(|target| {
+                                let object_class = flat_fast::header_class_ref(gc, href)?;
+                                ristretto_types::try_is_assignable_from_sync(target, object_class)
+                                    .filter(|matched| *matched)
+                            })
+                            .is_some();
                     if matched {
                         pc += 1;
                     } else {
                         exit_async_cur!();
                     }
-                } else {
-                    exit_async_cur!();
                 }
             }
             RegOp::InstanceOf { dst, obj, cp } => {
@@ -1781,37 +1799,40 @@ pub(crate) fn execute_reg_batch<const ACCOUNT: bool>(
                 if href.is_null() {
                     rset!(dst, FrameValue::Int(0));
                     pc += 1;
-                } else if let Some(&check) = cur_cached
-                    .alloc_refs
-                    .get(cp)
-                    .and_then(|e| e.type_check.get())
-                {
-                    let result = match check {
-                        flat_fast::CachedTypeCheck::AnyObject => Some(1),
-                        flat_fast::CachedTypeCheck::PrimitiveArray(tid) => {
-                            Some(i32::from(flat_fast::header_type_id(href) == tid))
-                        }
-                        flat_fast::CachedTypeCheck::ExactClass {
-                            type_id: tid,
-                            is_final_non_array,
-                        } => {
-                            if flat_fast::header_type_id(href) == tid {
-                                Some(1)
-                            } else if is_final_non_array {
-                                Some(0)
-                            } else {
-                                None
+                } else {
+                    let entry = cur_cached.alloc_refs.get(cp);
+                    let result = entry
+                        .and_then(|entry| entry.type_check.get().copied())
+                        .and_then(|check| match check {
+                            flat_fast::CachedTypeCheck::AnyObject => Some(1),
+                            flat_fast::CachedTypeCheck::PrimitiveArray(tid) => {
+                                Some(i32::from(flat_fast::header_type_id(href) == tid))
                             }
-                        }
-                    };
+                            flat_fast::CachedTypeCheck::ExactClass {
+                                type_id: tid,
+                                is_final_non_array,
+                            } => {
+                                if flat_fast::header_type_id(href) == tid {
+                                    Some(1)
+                                } else if is_final_non_array {
+                                    Some(0)
+                                } else {
+                                    None
+                                }
+                            }
+                        })
+                        .or_else(|| {
+                            let target = entry?.type_check_class.get()?;
+                            let object_class = flat_fast::header_class_ref(gc, href)?;
+                            ristretto_types::try_is_assignable_from_sync(target, object_class)
+                                .map(i32::from)
+                        });
                     if let Some(flag) = result {
                         rset!(dst, FrameValue::Int(flag));
                         pc += 1;
                     } else {
                         exit_async_cur!();
                     }
-                } else {
-                    exit_async_cur!();
                 }
             }
 

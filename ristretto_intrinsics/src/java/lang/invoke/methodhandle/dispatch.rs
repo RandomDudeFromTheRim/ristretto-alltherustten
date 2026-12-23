@@ -9,7 +9,7 @@ use ristretto_classloader::{Class, Object, ResolvedMethod, Value};
 use ristretto_macros::async_method;
 use ristretto_types::Error::InternalError;
 use ristretto_types::JavaError::NullPointerException;
-use ristretto_types::{Result, Thread, VM, method_resolution};
+use ristretto_types::{ClassRegistry, Result, Thread, VM, method_resolution};
 use std::sync::Arc;
 use tracing::debug;
 
@@ -149,24 +149,31 @@ pub async fn call_method_handle_target<T: Thread + 'static>(
         let flags = member.value("flags")?.as_i32()?;
         (class, member_type, member_name, member_descriptor, flags)
     };
-    let target_class_name = {
-        let target_class_object = member_class.as_object_ref()?;
-        get_class_name(&target_class_object)?
+    let vm = thread.vm()?;
+    let registered_target_class = ClassRegistry::for_vm(&*vm)?.class(&member_class);
+    let fallback_holder_name;
+    let holder_name = match &registered_target_class {
+        Some(class) => class.name(),
+        None => {
+            let target_class_object = member_class.as_object_ref()?;
+            fallback_holder_name = get_class_name(&target_class_object)?;
+            &fallback_holder_name
+        }
     };
 
     // Handle Holder classes and LambdaForm classes specially; these are synthetic entry points
     // that may have dynamically generated methods not present in the pre-compiled class files.
     // We use the LambdaForm interpreter to dispatch these methods.
-    if is_holder_class(&target_class_name) {
+    if is_holder_class(holder_name) {
         debug!(
-            "call_method_handle_target: dispatching to holder method {target_class_name}::{member_name}"
+            "call_method_handle_target: dispatching to holder method {holder_name}::{member_name}"
         );
         drop(mh_decode);
         let _mh_holder = mh_profile::enter(Phase::HolderDispatch);
         return dispatch_holder_method(thread, &member_name, arguments).await;
     }
 
-    debug!("call_method_handle_target: NOT a holder class: {target_class_name}");
+    debug!("call_method_handle_target: NOT a holder class: {holder_name}");
 
     drop(mh_decode);
     let mh_get_class = mh_profile::enter(Phase::TargetGetClass);
@@ -175,12 +182,13 @@ pub async fn call_method_handle_target<T: Thread + 'static>(
         Err(e) => {
             debug!(
                 "call_method_handle_target: Failed to load class '{}': {:?}",
-                target_class_name, e
+                holder_name, e
             );
             return Err(e);
         }
     };
     drop(mh_get_class);
+    let target_class_name = target_class.name();
 
     debug!(
         "call_method_handle_target: target_class={}, member_name={}, args={}",
@@ -283,7 +291,7 @@ pub async fn call_method_handle_target<T: Thread + 'static>(
                 return Err(InternalError(
                     [
                         "InvokeVirtual/Interface requires receiver: ",
-                        &target_class_name,
+                        target_class_name,
                         ".",
                         &member_name,
                         &member_descriptor,
@@ -298,7 +306,7 @@ pub async fn call_method_handle_target<T: Thread + 'static>(
                 return Err(NullPointerException(Some(
                     [
                         "Cannot invoke virtual method ",
-                        &target_class_name,
+                        target_class_name,
                         ".",
                         &member_name,
                         &member_descriptor,
@@ -346,7 +354,7 @@ pub async fn call_method_handle_target<T: Thread + 'static>(
                             InternalError(
                                 [
                                     "Static lambda method not found: ",
-                                    &target_class_name,
+                                    target_class_name,
                                     ".",
                                     &member_name,
                                     &member_descriptor,

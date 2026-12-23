@@ -85,14 +85,36 @@ pub(crate) async fn load_constant_async(
     stack: &mut OperandStack,
     index: u16,
 ) -> Result<ExecutionResult> {
+    if let Some(patched) = frame.class().constant_pool_patch(index)? {
+        stack.push(patched)?;
+        return Ok(Continue);
+    }
+    let thread = frame.thread()?;
+    let class = frame.class();
     let class_file = frame.class_file_arc();
-    let value = resolve_reference_constant_in_class_file(
-        &frame.thread()?,
-        frame.class(),
-        &class_file,
-        index,
-    )
-    .await?;
+    let constant = class_file
+        .constant_pool
+        .get(index)
+        .ok_or(InvalidConstantIndex(index))?;
+    // Dynamic and MethodHandle constants already use the per-class resolved-constant cache in
+    // their own resolution helpers. Cache the other reference kinds here so the Register-VM
+    // can reload them later entirely on the synchronous path.
+    let value = if matches!(constant, Constant::Dynamic { .. } | Constant::MethodHandle { .. }) {
+        resolve_reference_constant_in_class_file(&thread, class, &class_file, index).await?
+    } else {
+        super::invokedynamic::cached_constant(
+            &thread,
+            class,
+            Some(&class_file),
+            index,
+            || {
+                Box::pin(resolve_reference_constant_in_class_file(
+                    &thread, class, &class_file, index,
+                ))
+            },
+        )
+        .await?
+    };
     stack.push(value)?;
     Ok(Continue)
 }
