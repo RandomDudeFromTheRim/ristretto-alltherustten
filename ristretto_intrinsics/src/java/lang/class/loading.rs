@@ -1,12 +1,106 @@
 use super::{get_class, get_class_no_init};
+use crate::jdk::internal::reflect::reflection::is_caller_sensitive_frame;
 use ristretto_classfile::JavaStr;
 use ristretto_classfile::VersionSpecification::Any;
-use ristretto_classloader::{Class, GcObject, Value};
+use ristretto_classloader::{BorrowedReturn, BorrowedValue, Class, GcObject, Value};
 use ristretto_macros::intrinsic_method;
 use ristretto_types::JavaError::{ClassNotFoundException, NullPointerException};
-use ristretto_types::{BoxFuture, ClassRegistry, JavaObject, Parameters, Result, Thread, VM};
+use ristretto_types::{BoxFuture, ClassRegistry, Frame, JavaObject, Parameters, Result, Thread, VM};
 use std::sync::Arc;
 use tracing::debug;
+
+/// Guarded zero-refcount fast path for `Class.getClassLoader()`.
+///
+/// Once any non-null `SecurityManager` has been installed, this returns `None` so the async
+/// fallback performs the original caller-sensitive permission check. The check is repeated on
+/// every call; no compiled caller needs deoptimization when the global flag becomes true.
+pub fn get_class_loader_fast<T: Thread + 'static>(
+    _thread: &Arc<T>,
+    args: &[BorrowedValue<'_>],
+) -> Result<Option<BorrowedReturn>> {
+    if crate::security_manager_installed() {
+        return Ok(None);
+    }
+    let [BorrowedValue::Object(Some(object))] = args else {
+        return Ok(None);
+    };
+    let Some(class) = object.class_ref() else {
+        return Ok(None);
+    };
+    if class.name() != "java/lang/Class" {
+        return Ok(None);
+    }
+    let Ok(layout) = class.object_field_layout() else {
+        return Ok(None);
+    };
+    let Some(offset) = layout
+        .iter()
+        .rposition(|field| field.name() == "classLoader")
+    else {
+        return Ok(None);
+    };
+    Ok(Some(
+        object.read_slot_ordered_raw(offset, std::sync::atomic::Ordering::Acquire)?,
+    ))
+}
+
+#[intrinsic_method(
+    "java/lang/Class.getClassLoader()Ljava/lang/ClassLoader;",
+    Any,
+    fast_sync = get_class_loader_fast
+)]
+pub async fn get_class_loader<T: Thread + 'static>(
+    thread: Arc<T>,
+    mut parameters: Parameters,
+) -> Result<Option<Value>> {
+    let class_object = parameters.pop()?;
+    let class_loader = class_object.as_object_ref()?.value("classLoader")?;
+    if class_loader.is_null() || !crate::security_manager_installed() {
+        return Ok(Some(class_loader));
+    }
+
+    // A security manager is (or was) installed. Reproduce the original @CallerSensitive path:
+    // only a non-null manager requires a caller-class permission check.
+    let security_manager = thread
+        .try_invoke(
+            "java/lang/System",
+            "getSecurityManager()Ljava/lang/SecurityManager;",
+            &[] as &[Value],
+        )
+        .await?;
+    if security_manager.is_null() {
+        return Ok(Some(class_loader));
+    }
+
+    // The intrinsic replaced Class.getClassLoader's Java frame. The first visible frame is
+    // therefore its caller; skip reflection/caller-sensitive infrastructure exactly as
+    // Reflection.getCallerClass() does.
+    let frames = thread.frames().await?;
+    let mut caller = None;
+    for frame in frames.iter().rev() {
+        let class = frame.class();
+        let name = class.name();
+        if name.starts_with("jdk/internal/reflect/") || name.starts_with("sun/reflect/") {
+            continue;
+        }
+        if is_caller_sensitive_frame(frame.as_ref())? {
+            continue;
+        }
+        caller = Some(class.clone());
+        break;
+    }
+    if let Some(caller_class) = caller {
+        let caller_object = caller_class.to_object(&thread).await?;
+        thread
+            .invoke(
+                "java/lang/ClassLoader",
+                "checkClassLoaderPermission(Ljava/lang/ClassLoader;Ljava/lang/Class;)V",
+                &[class_loader.clone(), caller_object],
+            )
+            .await?;
+    }
+    Ok(Some(class_loader))
+}
 
 #[intrinsic_method("java/lang/Class.desiredAssertionStatus0(Ljava/lang/Class;)Z", Any)]
 pub async fn desired_assertion_status_0<T: Thread + 'static>(

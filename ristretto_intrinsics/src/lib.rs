@@ -25,8 +25,32 @@
     )
 )]
 
+/// Monotonic process-wide guard: set when a non-null Java `SecurityManager` is installed.
+///
+/// It is deliberately never cleared. While false, `Class.getClassLoader()` may use its
+/// stack-insensitive field-load fast path; once true, that intrinsic delegates to its
+/// caller-sensitive fallback implementation.
+pub static SECURITY_MANAGER_INSTALLED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Returns whether a non-null security manager has ever been installed in this process.
+#[inline]
+#[must_use]
+pub fn security_manager_installed() -> bool {
+    SECURITY_MANAGER_INSTALLED.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Conservatively marks that a non-null security manager installation was attempted.
+#[inline]
+pub fn mark_security_manager_installed() {
+    SECURITY_MANAGER_INSTALLED.store(true, std::sync::atomic::Ordering::Release);
+}
+
 #[cfg(test)]
 pub(crate) mod test;
+
+/// Opt-in MethodHandle lambda-form phase profiler consumed by the VM boot profile snapshot.
+pub mod mh_profile;
 
 /// Methods from the Apple-specific packages
 #[cfg(target_os = "macos")]

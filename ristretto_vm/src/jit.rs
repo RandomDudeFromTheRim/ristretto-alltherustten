@@ -3751,6 +3751,9 @@ impl Compiler {
         method: &Arc<Method>,
         intrinsic: crate::intrinsic_methods::IntrinsicMethod,
     ) -> Option<Arc<ristretto_jit::fast::FastFunction>> {
+        let guarded_class_get_classloader = class.name() == "java/lang/Class"
+            && method.name() == "getClassLoader"
+            && method.descriptor() == "()Ljava/lang/ClassLoader;";
         if self.interpreted
             || method
                 .access_flags()
@@ -3759,7 +3762,7 @@ impl Compiler {
                 intrinsic,
                 crate::intrinsic_methods::IntrinsicMethod::Async(_)
             )
-            || is_stack_sensitive_method(class, method)
+            || (is_stack_sensitive_method(class, method) && !guarded_class_get_classloader)
             || is_daemon_blocking_method(class, method)
         {
             return None;
@@ -3849,6 +3852,7 @@ impl Compiler {
                         | "getModifiers"
                         | "getClassAccessFlagsRaw0"
                         | "getSuperclass"
+                        | "getClassLoader"
                 ))
             || (cname == "sun/nio/ch/NativeThread" && mname == "currentNativeThread")
             || matches!(

@@ -1,6 +1,7 @@
 use super::holder::{dispatch_holder_method, is_holder_class};
 use super::lambda_form::get_object_class_name;
 use crate::bounds;
+use crate::mh_profile::{self, Phase};
 use crate::java::lang::class::get_class_name;
 use crate::java::lang::invoke::methodhandlenatives::{MemberNameFlags, member_field_offset};
 use ristretto_classfile::{CONSTRUCTOR_NAME, JavaStr, ReferenceKind};
@@ -136,7 +137,9 @@ pub async fn call_method_handle_target<T: Thread + 'static>(
     thread: Arc<T>,
     member: &Value,
     mut arguments: Vec<Value>,
-) -> Result<Value> {
+    ) -> Result<Value> {
+    let _mh_total = mh_profile::enter(Phase::TargetTotal);
+    let mh_decode = mh_profile::enter(Phase::TargetDecode);
     let (member_class, member_type, member_name, member_descriptor, flags) = {
         let member = member.as_object_ref()?;
         let class = member.value("clazz")?;
@@ -158,11 +161,15 @@ pub async fn call_method_handle_target<T: Thread + 'static>(
         debug!(
             "call_method_handle_target: dispatching to holder method {target_class_name}::{member_name}"
         );
+        drop(mh_decode);
+        let _mh_holder = mh_profile::enter(Phase::HolderDispatch);
         return dispatch_holder_method(thread, &member_name, arguments).await;
     }
 
     debug!("call_method_handle_target: NOT a holder class: {target_class_name}");
 
+    drop(mh_decode);
+    let mh_get_class = mh_profile::enter(Phase::TargetGetClass);
     let target_class = match crate::java::lang::class::get_class(&*thread, &member_class).await {
         Ok(c) => c,
         Err(e) => {
@@ -173,6 +180,7 @@ pub async fn call_method_handle_target<T: Thread + 'static>(
             return Err(e);
         }
     };
+    drop(mh_get_class);
 
     debug!(
         "call_method_handle_target: target_class={}, member_name={}, args={}",
@@ -196,6 +204,7 @@ pub async fn call_method_handle_target<T: Thread + 'static>(
             | ReferenceKind::GetStatic
             | ReferenceKind::PutStatic
     ) {
+        let _mh_field = mh_profile::enter(Phase::TargetFieldOps);
         let slot = usize::try_from(member_field_offset(&*thread, member).await?)?;
         return match reference_kind {
             ReferenceKind::GetStatic => Ok(target_class.static_value(slot)?),
@@ -226,6 +235,7 @@ pub async fn call_method_handle_target<T: Thread + 'static>(
         };
     }
 
+    let mh_desc = mh_profile::enter(Phase::TargetDescriptor);
     let member_descriptor = if let Ok(type_val) = &member_type {
         let type_class = get_object_class_name(type_val);
 
@@ -256,6 +266,7 @@ pub async fn call_method_handle_target<T: Thread + 'static>(
             "MemberName missing type/descriptor".to_string(),
         ));
     };
+    drop(mh_desc);
 
     debug!(
         "call_method_handle_target: class={}, name={}, descriptor={}, kind={:?}, args={}",
@@ -301,6 +312,7 @@ pub async fn call_method_handle_target<T: Thread + 'static>(
             // Try to find method on target class first, then on receiver's class if not found
             // This handles lambda methods where MemberName.clazz may be Object but the
             // lambda method is defined on the actual interface/class
+            let mh_lookup = mh_profile::enter(Phase::TargetLookup);
             let target = find_method_in_hierarchy(
                 &thread,
                 &target_class,
@@ -309,18 +321,22 @@ pub async fn call_method_handle_target<T: Thread + 'static>(
                 &member_descriptor,
             )
             .await?;
+            drop(mh_lookup);
 
             let mut call_arguments = vec![receiver];
             call_arguments.extend(arguments);
+            let mh_exec = mh_profile::enter(Phase::TargetExecute);
             let result = thread
                 .execute(&target.declaring_class, &target.method, &call_arguments)
                 .await?;
+            drop(mh_exec);
             // For void methods, return null; otherwise return the result
             Ok(result.unwrap_or_else(Value::null))
         }
         ReferenceKind::InvokeStatic => {
             // For static methods (including static lambda methods), try the target class first
             // If not found and it's a lambda method, try to find it in arguments' class hierarchy
+            let mh_lookup = mh_profile::enter(Phase::TargetLookup);
             let target = match target_class.resolve_method(&member_name, &member_descriptor) {
                 Ok(target) => target,
                 Err(_) if member_name.starts_with("lambda$") => {
@@ -341,12 +357,16 @@ pub async fn call_method_handle_target<T: Thread + 'static>(
                 }
                 Err(e) => return Err(e.into()),
             };
+            drop(mh_lookup);
+            let mh_exec = mh_profile::enter(Phase::TargetExecute);
             let result = thread
                 .execute(&target.declaring_class, &target.method, &arguments)
                 .await?;
+            drop(mh_exec);
             Ok(result.unwrap_or_else(Value::null))
         }
         ReferenceKind::InvokeSpecial | ReferenceKind::NewInvokeSpecial => {
+            let _mh_special = mh_profile::enter(Phase::TargetSpecial);
             invoke_special(
                 thread,
                 target_class,

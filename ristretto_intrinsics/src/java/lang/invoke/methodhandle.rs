@@ -13,6 +13,7 @@ use ristretto_classloader::Value;
 use ristretto_macros::intrinsic_method;
 use ristretto_types::Error::InternalError;
 use ristretto_types::{Parameters, Result, Thread};
+use crate::mh_profile::{self, Phase};
 use std::sync::Arc;
 
 #[intrinsic_method(
@@ -33,6 +34,8 @@ async fn invoke_handle<T: Thread + 'static>(
     mut parameters: Parameters,
     operation: &str,
 ) -> Result<Option<Value>> {
+    mh_profile::count_entry(mh_profile::COUNT_INVOKE_HANDLE_ENTRY);
+    let mh_phase = mh_profile::enter(Phase::InvokeHandlePrologue);
     let call_site_type = parameters.call_site_type.take();
     let mut arguments = parameters.into_vec();
     let handle = arguments
@@ -65,6 +68,7 @@ async fn invoke_handle<T: Thread + 'static>(
     if let Some(form) = form.filter(|value| !value.is_null()) {
         let entry = form.as_object_ref()?.value("vmentry").ok();
         if let Some(entry) = entry.filter(|value| !value.is_null()) {
+            drop(mh_phase);
             return call_method_handle_target(thread, &entry, arguments)
                 .await
                 .map(Some);
@@ -72,6 +76,7 @@ async fn invoke_handle<T: Thread + 'static>(
     }
 
     if let Some(member) = member.filter(|value| !value.is_null()) {
+        drop(mh_phase);
         arguments.remove(0);
         return call_method_handle_target(thread, &member, arguments)
             .await
@@ -102,6 +107,7 @@ pub async fn invoke_exact<T: Thread + 'static>(
     thread: Arc<T>,
     parameters: Parameters,
 ) -> Result<Option<Value>> {
+    mh_profile::count_entry(mh_profile::COUNT_INVOKE_EXACT_ENTRY);
     invoke_handle(thread, parameters, "invokeExact").await
 }
 

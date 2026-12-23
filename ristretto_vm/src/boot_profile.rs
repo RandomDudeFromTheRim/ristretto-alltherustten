@@ -108,6 +108,8 @@ static RESUME_BOUNDARY_COUNTS: [AtomicU64; RESUME_BOUNDARY_KINDS] =
     [const { AtomicU64::new(0) }; RESUME_BOUNDARY_KINDS];
 static RESUME_BOUNDARY_MAIN: [AtomicU64; RESUME_BOUNDARY_KINDS] =
     [const { AtomicU64::new(0) }; RESUME_BOUNDARY_KINDS];
+static ASYNC_OPCODE_COUNTS: [AtomicU64; 256] = [const { AtomicU64::new(0) }; 256];
+static ASYNC_OPCODE_MAIN: [AtomicU64; 256] = [const { AtomicU64::new(0) }; 256];
 
 const SAMPLED_BUCKETS: usize = 3;
 const SAMPLE_EVERY: u64 = 16;
@@ -241,6 +243,7 @@ pub fn start_window() {
     }
     let now = Instant::now();
     START.get_or_init(|| now);
+    ristretto_intrinsics::mh_profile::mark_main_thread();
     THREAD.with(|state| {
         let mut state = state.borrow_mut();
         state.is_main = true;
@@ -277,6 +280,46 @@ pub fn record_resume_boundary(kind: ResumeBoundaryKind) {
         if THREAD.with(|cell| cell.borrow().is_main) {
             RESUME_BOUNDARY_MAIN[kind as usize].fetch_add(1, Ordering::Relaxed);
         }
+    }
+}
+
+/// Counts one `BatchExit::Async(Instruction)` boundary by JVM opcode byte.
+#[inline]
+pub fn record_async_boundary_opcode(opcode: u8) {
+    if enabled() {
+        ASYNC_OPCODE_COUNTS[usize::from(opcode)].fetch_add(1, Ordering::Relaxed);
+        if THREAD.with(|cell| cell.borrow().is_main) {
+            ASYNC_OPCODE_MAIN[usize::from(opcode)].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+fn opcode_name(opcode: u8) -> &'static str {
+    match opcode {
+        0 => "nop",
+        18 => "ldc",
+        19 => "ldc_w",
+        20 => "ldc2_w",
+        83 => "aastore",
+        178 => "getstatic",
+        179 => "putstatic",
+        180 => "getfield",
+        181 => "putfield",
+        182 => "invokevirtual",
+        183 => "invokespecial",
+        184 => "invokestatic",
+        185 => "invokeinterface",
+        186 => "invokedynamic",
+        187 => "new",
+        188 => "newarray",
+        189 => "anewarray",
+        191 => "athrow",
+        192 => "checkcast",
+        193 => "instanceof",
+        194 => "monitorenter",
+        195 => "monitorexit",
+        197 => "multianewarray",
+        _ => "other",
     }
 }
 
@@ -667,6 +710,30 @@ pub fn write_snapshot(vm: &VM, path: &Path) -> std::io::Result<()> {
             .load(Ordering::Relaxed)
         );
     }
+    let mut opcode_rows: Vec<(u64, u64, u8)> = (0..256)
+        .filter_map(|opcode| {
+            let all = ASYNC_OPCODE_COUNTS[opcode].load(Ordering::Relaxed);
+            let main = ASYNC_OPCODE_MAIN[opcode].load(Ordering::Relaxed);
+            (all != 0).then_some((main, all, u8::try_from(opcode).ok()?))
+        })
+        .collect();
+    opcode_rows.sort_unstable_by(|left, right| {
+        right
+            .0
+            .cmp(&left.0)
+            .then_with(|| right.1.cmp(&left.1))
+            .then_with(|| left.2.cmp(&right.2))
+    });
+    let _ = writeln!(out, "--- BatchExit::Async opcode histogram (main / all counts) ---");
+    for (main, all, opcode) in opcode_rows {
+        let _ = writeln!(
+            out,
+            "  {:<20} main={:<10} all={}",
+            opcode_name(opcode),
+            main,
+            all
+        );
+    }
     let _ = writeln!(
         out,
         "--- cold_uncompiled_target classes (counted at entry; async_pending wins after rejected is false) ---"
@@ -806,5 +873,6 @@ pub fn write_snapshot(vm: &VM, path: &Path) -> std::io::Result<()> {
             stats.bytes_live
         );
     }
+    ristretto_intrinsics::mh_profile::write_report(&mut out);
     std::fs::write(path, out)
 }

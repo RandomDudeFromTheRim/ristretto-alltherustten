@@ -2,6 +2,7 @@ use super::{call_method_handle_target, invoke_handle};
 use crate::bounds;
 use crate::java::lang::class::get_class_name;
 use crate::java::lang::invoke::methodhandlenatives::MemberNameFlags;
+use crate::mh_profile::{self, Phase};
 use ristretto_classfile::{FieldType, JavaStr, MethodAccessFlags, ReferenceKind};
 use ristretto_classloader::Value;
 use ristretto_macros::async_method;
@@ -18,6 +19,8 @@ pub(super) async fn interpret_lambda_form<T: Thread + 'static>(
     form: &Value,
     input_args: Vec<Value>,
 ) -> Result<Value> {
+    mh_profile::count_entry(mh_profile::COUNT_LAMBDA_FORM_ENTRY);
+    let mh_header = mh_profile::enter(Phase::LambdaHeader);
     let (arity, result_index, names_elements) = {
         let form_ref = form.as_object_ref()?;
         let arity = usize::try_from(form_ref.value("arity")?.as_i32()?)?;
@@ -42,8 +45,10 @@ pub(super) async fn interpret_lambda_form<T: Thread + 'static>(
     while values.len() < arity {
         values.push(Value::Object(None));
     }
+    drop(mh_header);
 
     // Execute each Name beyond the input parameters
+    let mh_loop = mh_profile::enter(Phase::LambdaNameLoop);
     for name in names_elements.iter().skip(arity) {
         if name.is_null() {
             values.push(Value::Object(None));
@@ -58,8 +63,10 @@ pub(super) async fn interpret_lambda_form<T: Thread + 'static>(
         };
         values.push(result);
     }
+    drop(mh_loop);
 
     // Return the result
+    let _mh_result = mh_profile::enter(Phase::LambdaResult);
     if result_index < 0 {
         Ok(Value::Object(None))
     } else {
@@ -83,6 +90,8 @@ async fn interpret_name<T: Thread + 'static>(
     name: &Value,
     values: &[Value],
 ) -> Result<Value> {
+    mh_profile::count_entry(mh_profile::COUNT_NAME_ENTRY);
+    let mh_decode = mh_profile::enter(Phase::NameDecode);
     let (args_elements, function, type_val_opt) = {
         let name_ref = name.as_object_ref()?;
         let args = name_ref.value("arguments")?;
@@ -122,8 +131,10 @@ async fn interpret_name<T: Thread + 'static>(
         );
         (intrinsic_name, member, resolved_handle, param_is_primitive)
     };
+    drop(mh_decode);
 
     // Resolve each argument; if it's a Name, look it up in values.
+    let mh_resolve = mh_profile::enter(Phase::NameResolveArgs);
     let mut resolved_args: Vec<Value> = Vec::with_capacity(args_elements.len());
     for (arg_index, arg_val) in args_elements.iter().enumerate() {
         let expects_primitive = param_is_primitive
@@ -134,6 +145,7 @@ async fn interpret_name<T: Thread + 'static>(
         let resolved = resolve_lambda_form_argument(arg_val, values, expects_primitive)?;
         resolved_args.push(resolved);
     }
+    drop(mh_resolve);
 
     // Handle intrinsic operations
     if let Some(intrinsic) = &intrinsic_name {
@@ -159,6 +171,7 @@ async fn interpret_name<T: Thread + 'static>(
 
     // Invoke via `member` if present; otherwise fall back to `resolvedHandle` (used by
     // NamedFunction(MethodHandle) constructors on Java 8/11 such as asCollector/spreadInvoker).
+    let mh_invoke = mh_profile::enter(Phase::NameInvoke);
     let result = if !member.is_null() {
         call_method_handle_target(thread.clone(), &member, resolved_args).await?
     } else if let Some(handle) = resolved_handle.filter(|v| !v.is_null()) {
@@ -173,8 +186,10 @@ async fn interpret_name<T: Thread + 'static>(
             "NamedFunction has neither member nor resolvedHandle - cannot invoke".to_string(),
         ));
     };
+    drop(mh_invoke);
 
     // Check if we need to box the result based on the Name's expected type
+    let _mh_box = mh_profile::enter(Phase::NameBox);
     if let Some(type_val) = &type_val_opt {
         let expected_object = is_object_type(type_val);
         if expected_object && is_primitive(&result) {

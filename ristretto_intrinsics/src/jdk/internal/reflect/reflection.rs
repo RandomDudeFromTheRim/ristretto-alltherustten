@@ -83,7 +83,7 @@ pub async fn get_caller_class<T: Thread + 'static>(
     Ok(Some(Value::Object(None)))
 }
 
-fn is_caller_sensitive_frame<F: Frame>(frame: &F) -> Result<bool> {
+pub(crate) fn is_caller_sensitive_frame<F: Frame>(frame: &F) -> Result<bool> {
     let class_file = frame.class().class_file();
     let constant_pool = &class_file.constant_pool;
     let method = frame.method();

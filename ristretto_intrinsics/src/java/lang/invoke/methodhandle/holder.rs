@@ -2,6 +2,7 @@ use super::dispatch::{call_method_handle_target, is_same_or_subclass_of, method_
 use super::lambda_form::{get_object_class_name, interpret_lambda_form};
 use crate::java::lang::class::get_class_name;
 use crate::java::lang::invoke::methodhandlenatives::MemberNameFlags;
+use crate::mh_profile::{self, Phase};
 use ristretto_classfile::{CONSTRUCTOR_NAME, ReferenceKind};
 use ristretto_classloader::{Class, Object, Value};
 use ristretto_macros::async_method;
@@ -89,6 +90,7 @@ async fn dispatch_holder_method_internal<T: Thread + 'static>(
             "Maximum method handle chain depth ({MAX_DEPTH}) exceeded for {method_name}"
         )));
     }
+    let _holder_setup = mh_profile::enter(Phase::HolderSetup);
 
     debug!(
         "dispatch_holder_method: method_name={}, args={}, depth={}",
@@ -316,7 +318,10 @@ async fn dispatch_holder_method_internal<T: Thread + 'static>(
         input_args.push(method_handle.clone());
         input_args.extend(arguments.clone());
 
-        match interpret_lambda_form(thread.clone(), &form, input_args).await {
+        let mh_lambda = mh_profile::enter(Phase::HolderLambdaForm);
+        let lambda_result = interpret_lambda_form(thread.clone(), &form, input_args).await;
+        drop(mh_lambda);
+        match lambda_result {
             Ok(result) => {
                 return Ok(result);
             }

@@ -675,6 +675,15 @@ impl Thread {
         let class_name = class.name();
         let method_name = method.name();
         let method_descriptor = method.descriptor();
+        if class_name == "java/lang/System"
+            && matches!(method_name, "setSecurityManager" | "setSecurityManager0")
+            && let Ok(values) = CallerFrame::as_values(caller.as_ref(), &parameters)
+            && values.iter().any(|value| !value.is_null())
+        {
+            // Conservative monotonic guard: once a non-null security manager installation is
+            // attempted, Class.getClassLoader serves only its caller-sensitive fallback.
+            ristretto_intrinsics::mark_security_manager_installed();
+        }
         let method_registry = vm.method_registry();
         let mut rust_method = match intrinsic {
             crate::frame::IntrinsicBinding::Resolved(method) => method,
@@ -1892,6 +1901,9 @@ impl Thread {
                         BatchExit::Fault(_) => crate::boot_profile::ResumeBoundaryKind::Fault,
                     };
                     crate::boot_profile::record_resume_boundary(kind);
+                    if let BatchExit::Async(instruction) = &boundary {
+                        crate::boot_profile::record_async_boundary_opcode(instruction.code());
+                    }
                 }
                 let boot_resume_sample = crate::boot_profile::enter(
                     crate::boot_profile::BootBucket::InterpResumeBatch,
