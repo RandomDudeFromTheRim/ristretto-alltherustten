@@ -517,7 +517,13 @@ impl Thread {
         } else {
             None
         };
+        let boot_process_values = if boot_invoke_dispatch {
+            crate::boot_profile::enter(crate::boot_profile::BootBucket::ProcessValues)
+        } else {
+            None
+        };
         let parameters = process_values(self, parameters).await?;
+        drop(boot_process_values);
         let base_depth = self.stack.read().entries.len();
         let mut boundary = ExecutionBoundary {
             thread: self,
@@ -536,7 +542,13 @@ impl Thread {
             has_return_type: false,
         };
 
+        let boot_dispatch_method = if boot_invoke_dispatch {
+            crate::boot_profile::enter(crate::boot_profile::BootBucket::DispatchMethod)
+        } else {
+            None
+        };
         let dispatch_result = self.dispatch_method(call, None).await;
+        drop(boot_dispatch_method);
         drop(boot_prelude);
         let result = match dispatch_result {
             Ok(DispatchResult::FramePushed) => {
@@ -636,6 +648,22 @@ impl Thread {
         mut caller: Option<CallerFrame<'_, '_>>,
         scoped_access: Option<Arc<ScopedAccess>>,
     ) -> Result<DispatchResult> {
+        let boot_dispatch_method = crate::boot_profile::current_bucket()
+            == Some(crate::boot_profile::BootBucket::DispatchMethod as usize);
+        let boot_interp_dispatch = matches!(
+            crate::boot_profile::current_bucket(),
+            Some(bucket)
+                if bucket == crate::boot_profile::BootBucket::InterpDispatchActive as usize
+                    || bucket
+                        == crate::boot_profile::BootBucket::InterpDispatchStack as usize
+        );
+        let boot_lookup = if boot_dispatch_method {
+            crate::boot_profile::enter(
+                crate::boot_profile::BootBucket::DispatchLookup,
+            )
+        } else {
+            None
+        };
         let vm = self.vm()?;
         let MethodCall {
             intrinsic,
@@ -658,9 +686,16 @@ impl Thread {
             rust_method =
                 Self::resolve_prefixed_intrinsic(&vm, class_name, method_name, method_descriptor);
         }
+        drop(boot_lookup);
+        let boot_verify = if boot_dispatch_method {
+            crate::boot_profile::enter(crate::boot_profile::BootBucket::DispatchVerify)
+        } else {
+            None
+        };
         if rust_method.is_none() && !method.is_native() {
             self.verify_class_if_needed(&vm, &class).await?;
         }
+        drop(boot_verify);
         #[cfg(any(
             target_family = "wasm",
             all(
@@ -674,6 +709,11 @@ impl Thread {
                 ))
             )
         ))]
+        let boot_compile_check = if boot_dispatch_method {
+            crate::boot_profile::enter(crate::boot_profile::BootBucket::DispatchCompileCheck)
+        } else {
+            None
+        };
         let fast_jit_method = if !vm.is_debug_active()
             && !self.has_mounted_continuation()
             && rust_method.is_none()
@@ -701,6 +741,7 @@ impl Thread {
             )
         )))]
         let fast_jit_method: Option<()> = None;
+        drop(boot_compile_check);
 
         if event_enabled!(Level::DEBUG) {
             self.debug_execute(
@@ -784,6 +825,11 @@ impl Thread {
         // Drop `Arc<VM>` before potentially suspending on a contended monitor so blocked daemon
         // threads never pin the VM and prevent `VM::drop` / runtime teardown.
         drop(vm);
+        let boot_monitor = if boot_dispatch_method {
+            crate::boot_profile::enter(crate::boot_profile::BootBucket::DispatchMonitor)
+        } else {
+            None
+        };
         let mut monitor_guard = if method
             .access_flags()
             .contains(MethodAccessFlags::SYNCHRONIZED)
@@ -811,8 +857,25 @@ impl Thread {
         } else {
             MonitorGuard::default()
         };
+        drop(boot_monitor);
 
         if let Some(rust_method) = rust_method {
+            let method_key = Arc::as_ptr(&method) as usize;
+            let _boot_intrinsic = if boot_dispatch_method {
+                crate::boot_profile::record_dispatch_intrinsic(
+                    method_key,
+                    || format!("{}.{}", class.name(), method.name()),
+                );
+                crate::boot_profile::enter_dispatch_intrinsic(method_key)
+            } else if boot_interp_dispatch {
+                crate::boot_profile::record_interp_intrinsic(
+                    method_key,
+                    || format!("{}.{}", class.name(), method.name()),
+                );
+                crate::boot_profile::enter_interp_intrinsic(method_key)
+            } else {
+                None
+            };
             let Some(thread) = self.thread.upgrade() else {
                 return Err(InternalError("Call stack is not available".to_string()));
             };
@@ -865,6 +928,11 @@ impl Thread {
         }
 
         if method.is_native() {
+            let _boot_native = if boot_dispatch_method {
+                crate::boot_profile::enter(crate::boot_profile::BootBucket::DispatchNative)
+            } else {
+                None
+            };
             #[cfg(not(target_family = "wasm"))]
             {
                 let Some(thread) = self.thread.upgrade() else {
@@ -959,6 +1027,11 @@ impl Thread {
         } else {
             None
         };
+        let boot_frame_alloc = if boot_dispatch_method {
+            crate::boot_profile::enter(crate::boot_profile::BootBucket::DispatchFrameAlloc)
+        } else {
+            None
+        };
         let frame_slots = Frame::stack_slots_for(&method)?;
         let deferred = {
             let mut stack = self.stack.write();
@@ -967,6 +1040,11 @@ impl Thread {
             if self.gc_context.is_some() {
                 let _ = state.unpin_for_sync(vm.garbage_collector());
             }
+            let boot_param_init = if boot_dispatch_method {
+                crate::boot_profile::enter(crate::boot_profile::BootBucket::DispatchParamInit)
+            } else {
+                None
+            };
             let deferred = match caller.as_mut() {
                 Some(CallerFrame::Active(active)) => {
                     parameters.initialize(&mut state, &class, &method, Some(&mut active.state))?
@@ -982,6 +1060,7 @@ impl Thread {
                 )?,
                 None => parameters.initialize(&mut state, &class, &method, None)?,
             };
+            drop(boot_param_init);
             let frame = stack.take_frame(&self.thread, &class, &method);
             stack.push(
                 frame,
@@ -993,6 +1072,7 @@ impl Thread {
             )?;
             deferred
         };
+        drop(boot_frame_alloc);
         drop(deferred);
         #[cfg(feature = "execution-profile")]
         vm.execution_recorder.interpreted(&class, &method);
@@ -1643,7 +1723,11 @@ impl Thread {
                         } else {
                             None
                         };
+                        let boot_sample = crate::boot_profile::enter(
+                            crate::boot_profile::BootBucket::InterpDispatchStack,
+                        );
                         let result = self.dispatch_method_from_stack(call).await;
+                        drop(boot_sample);
                         drop(boot_dispatch);
                         result
                     };
@@ -1775,11 +1859,20 @@ impl Thread {
                 } else {
                     None
                 };
-                let result = match active.frame.resume_batch(&mut active.state, boundary).await {
+                let boot_resume_sample = crate::boot_profile::enter(
+                    crate::boot_profile::BootBucket::InterpResumeBatch,
+                );
+                let resume_result = active.frame.resume_batch(&mut active.state, boundary).await;
+                drop(boot_resume_sample);
+                let result = match resume_result {
                 Ok(ExecutionResult::Continue) => Ok(None),
                 Ok(ExecutionResult::Call(call)) => {
                     let has_return_type = call.has_return_type;
+                    let boot_active_sample = crate::boot_profile::enter(
+                        crate::boot_profile::BootBucket::InterpDispatchActive,
+                    );
                     let dispatch_result = self.dispatch_method_from_active(call, &mut active).await;
+                    drop(boot_active_sample);
                     match dispatch_result {
                         Ok(DispatchResult::FramePushed) => Ok(None),
                         Ok(DispatchResult::Completed(value)) => active

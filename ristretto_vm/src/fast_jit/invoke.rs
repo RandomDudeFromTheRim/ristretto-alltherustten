@@ -698,6 +698,40 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                         crate::boot_profile::record_invoke_slow_reason(
                             InvokeSlowReason::ColdUncompiledTarget,
                         );
+                        if crate::boot_profile::enabled() {
+                            let permanently_ineligible =
+                                c.is_fast_rejected(&target_class, &target_method);
+                            #[cfg(all(
+                                not(target_family = "wasm"),
+                                target_endian = "little",
+                                target_pointer_width = "64",
+                                not(any(
+                                    target_arch = "mips",
+                                    target_arch = "mips64",
+                                    target_os = "dragonfly",
+                                    target_os = "solaris"
+                                ))
+                            ))]
+                            let async_pending = c.is_tier1_async_in_flight(&target_method);
+                            #[cfg(not(all(
+                                not(target_family = "wasm"),
+                                target_endian = "little",
+                                target_pointer_width = "64",
+                                not(any(
+                                    target_arch = "mips",
+                                    target_arch = "mips64",
+                                    target_os = "dragonfly",
+                                    target_os = "solaris"
+                                ))
+                            )))]
+                            let async_pending = false;
+                            crate::boot_profile::record_cold_uncompiled_target(
+                                Arc::as_ptr(&target_method) as usize,
+                                permanently_ineligible,
+                                async_pending,
+                                || format!("{}.{}", target_class.name(), target_method.name()),
+                            );
+                        }
                     }
 
                     // Execute via normal VM dispatch (tiered compilation/interpreter, intrinsics,

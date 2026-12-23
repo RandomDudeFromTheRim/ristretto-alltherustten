@@ -312,6 +312,9 @@ panic = "unwind"
 inherits = "release"
 codegen-units = 16
 lto = false
+opt-level = 3
+incremental = true
+debug = 0
 
 [profile.dist]
 inherits = "release"

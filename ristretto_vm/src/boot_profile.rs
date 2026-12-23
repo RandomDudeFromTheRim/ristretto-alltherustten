@@ -7,11 +7,13 @@
 //! snapshotted into the same report.  All counters are inert unless enabled.
 
 use crate::VM;
+use dashmap::DashMap;
 use ristretto_types::VM as _;
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
@@ -29,9 +31,23 @@ pub enum BootBucket {
     AsyncInterpreter = 7,
     InterpreterSafepoint = 8,
     InterpreterDispatch = 9,
+    ProcessValues = 10,
+    DispatchMethod = 11,
+    DispatchLookup = 12,
+    DispatchVerify = 13,
+    DispatchCompileCheck = 14,
+    DispatchFrameAlloc = 15,
+    DispatchParamInit = 16,
+    DispatchMonitor = 17,
+    DispatchIntrinsic = 18,
+    DispatchNative = 19,
+    InterpResumeBatch = 20,
+    InterpDispatchActive = 21,
+    InterpDispatchStack = 22,
+    InterpIntrinsic = 23,
 }
 
-const BUCKETS: usize = 10;
+const BUCKETS: usize = 24;
 const NAMES: [&str; BUCKETS] = [
     "jit_compile",
     "interpreter",
@@ -43,6 +59,38 @@ const NAMES: [&str; BUCKETS] = [
     "async_interpreter",
     "interp_safepoint",
     "interp_dispatch",
+    "process_values",
+    "dispatch_method",
+    "dispatch_lookup",
+    "dispatch_verify",
+    "dispatch_compile_check",
+    "dispatch_frame_alloc",
+    "dispatch_param_init",
+    "dispatch_monitor",
+    "dispatch_intrinsic",
+    "dispatch_native",
+    "interp_resume_batch",
+    "interp_dispatch_active",
+    "interp_dispatch_stack",
+    "interp_intrinsic",
+];
+
+/// Sampled inclusive timers for the inner async-interpreter dispatch paths. They do not alter the
+/// exclusive scope stack; raw sampled time is multiplied by `SAMPLE_EVERY` in the snapshot.
+#[derive(Clone, Copy, Debug)]
+#[repr(usize)]
+pub enum SampledBucket {
+    InterpResumeBatch = 0,
+    InterpDispatchActive = 1,
+    InterpDispatchStack = 2,
+}
+
+const SAMPLED_BUCKETS: usize = 3;
+const SAMPLE_EVERY: u64 = 16;
+const SAMPLED_NAMES: [&str; SAMPLED_BUCKETS] = [
+    "interp_resume_batch",
+    "interp_dispatch_active",
+    "interp_dispatch_stack",
 ];
 
 /// Non-exclusive tallies describing why `jit_fast_invoke_slow` was entered and which path it
@@ -93,12 +141,50 @@ static NATIVE_NS: AtomicU64 = AtomicU64::new(0);
 static NATIVE_MAIN_NS: AtomicU64 = AtomicU64::new(0);
 static NATIVE_CALLS: AtomicU64 = AtomicU64::new(0);
 static INVOKE_REASON_COUNTS: [AtomicU64; INVOKE_REASONS] = [const { AtomicU64::new(0) }; INVOKE_REASONS];
+static SAMPLE_TICKS: [AtomicU64; SAMPLED_BUCKETS] =
+    [const { AtomicU64::new(0) }; SAMPLED_BUCKETS];
+static SAMPLED_NS: [AtomicU64; SAMPLED_BUCKETS] =
+    [const { AtomicU64::new(0) }; SAMPLED_BUCKETS];
+static SAMPLED_MAIN_NS: [AtomicU64; SAMPLED_BUCKETS] =
+    [const { AtomicU64::new(0) }; SAMPLED_BUCKETS];
+static SAMPLED_COUNT: [AtomicU64; SAMPLED_BUCKETS] =
+    [const { AtomicU64::new(0) }; SAMPLED_BUCKETS];
+const COLD_TARGET_CLASSES: usize = 3;
+const COLD_TARGET_CLASS_NAMES: [&str; COLD_TARGET_CLASSES] = [
+    "permanently_ineligible_or_rejected",
+    "async_compile_in_flight",
+    "eligible_not_yet_in_flight",
+];
+static COLD_TARGET_CLASS_COUNTS: [AtomicU64; COLD_TARGET_CLASSES] =
+    [const { AtomicU64::new(0) }; COLD_TARGET_CLASSES];
+
+struct ColdTargetEntry {
+    name: String,
+    calls: [u64; COLD_TARGET_CLASSES],
+}
+
+static COLD_TARGETS: OnceLock<Mutex<HashMap<usize, ColdTargetEntry>>> = OnceLock::new();
+
+struct HotNameEntry {
+    name: String,
+    calls: AtomicU64,
+    main_calls: AtomicU64,
+    time_ns: AtomicU64,
+    main_time_ns: AtomicU64,
+}
+
+const INTRINSIC_GROUP_DISPATCH: u8 = 0;
+const INTRINSIC_GROUP_INTERP: u8 = 1;
+static INTRINSIC_NAMES: OnceLock<DashMap<(u8, usize), HotNameEntry>> = OnceLock::new();
 
 #[derive(Debug)]
 struct ThreadState {
     current: Option<usize>,
     since: Instant,
     is_main: bool,
+    sampled: Option<usize>,
+    sampled_since: Instant,
+    sampled_pause_depth: u32,
 }
 
 thread_local! {
@@ -106,6 +192,9 @@ thread_local! {
         current: None,
         since: Instant::now(),
         is_main: false,
+        sampled: None,
+        sampled_since: Instant::now(),
+        sampled_pause_depth: 0,
     });
 }
 
@@ -130,6 +219,9 @@ pub fn start_window() {
         state.is_main = true;
         state.current = None;
         state.since = now;
+        state.sampled = None;
+        state.sampled_since = now;
+        state.sampled_pause_depth = 0;
     });
 }
 
@@ -156,14 +248,24 @@ fn add_time(bucket: usize, elapsed_ns: u64, is_main: bool) {
     }
 }
 
+fn add_sampled_time(bucket: usize, elapsed_ns: u64, is_main: bool) {
+    SAMPLED_NS[bucket].fetch_add(elapsed_ns, Ordering::Relaxed);
+    if is_main {
+        SAMPLED_MAIN_NS[bucket].fetch_add(elapsed_ns, Ordering::Relaxed);
+    }
+}
+
 /// RAII token for an exclusive synchronous execution scope.
 #[derive(Debug)]
 pub struct BootScope {
     previous: Option<usize>,
+    timed_intrinsic: Option<(u8, usize)>,
 }
 
 impl Drop for BootScope {
     fn drop(&mut self) {
+        let mut tagged_elapsed = None;
+        let mut tagged_main = false;
         THREAD.with(|cell| {
             let mut state = cell.borrow_mut();
             let now = Instant::now();
@@ -172,9 +274,22 @@ impl Drop for BootScope {
             if let Some(current) = state.current {
                 add_time(current, elapsed, state.is_main);
             }
+            if self.timed_intrinsic.is_some() {
+                tagged_elapsed = Some(elapsed);
+                tagged_main = state.is_main;
+            }
             state.current = self.previous;
             state.since = now;
+            if state.sampled.is_some() && state.sampled_pause_depth > 0 {
+                state.sampled_pause_depth -= 1;
+                if state.sampled_pause_depth == 0 {
+                    state.sampled_since = now;
+                }
+            }
         });
+        if let (Some(tag), Some(elapsed)) = (self.timed_intrinsic, tagged_elapsed) {
+            record_intrinsic_time(tag, elapsed, tagged_main);
+        }
     }
 }
 
@@ -182,6 +297,30 @@ impl Drop for BootScope {
 #[inline]
 #[must_use]
 pub fn enter(bucket: BootBucket) -> Option<BootScope> {
+    enter_tagged(bucket, None)
+}
+
+/// Enters the `dispatch_intrinsic` scope with per-method exclusive-time attribution.
+#[inline]
+#[must_use]
+pub fn enter_dispatch_intrinsic(method_key: usize) -> Option<BootScope> {
+    enter_tagged(
+        BootBucket::DispatchIntrinsic,
+        Some((INTRINSIC_GROUP_DISPATCH, method_key)),
+    )
+}
+
+/// Enters the `interp_intrinsic` scope with per-method exclusive-time attribution.
+#[inline]
+#[must_use]
+pub fn enter_interp_intrinsic(method_key: usize) -> Option<BootScope> {
+    enter_tagged(
+        BootBucket::InterpIntrinsic,
+        Some((INTRINSIC_GROUP_INTERP, method_key)),
+    )
+}
+
+fn enter_tagged(bucket: BootBucket, timed_intrinsic: Option<(u8, usize)>) -> Option<BootScope> {
     if !enabled() {
         return None;
     }
@@ -198,7 +337,20 @@ pub fn enter(bucket: BootBucket) -> Option<BootScope> {
         let previous = state.current;
         state.current = Some(index);
         state.since = now;
-        Some(BootScope { previous })
+        if let Some(sampled) = state.sampled {
+            if state.sampled_pause_depth == 0 {
+                let elapsed = u64::try_from(
+                    now.saturating_duration_since(state.sampled_since).as_nanos(),
+                )
+                .unwrap_or(u64::MAX);
+                add_sampled_time(sampled, elapsed, state.is_main);
+            }
+            state.sampled_pause_depth = state.sampled_pause_depth.saturating_add(1);
+        }
+        Some(BootScope {
+            previous,
+            timed_intrinsic,
+        })
     })
 }
 
@@ -214,6 +366,148 @@ pub fn current_bucket() -> Option<usize> {
         return None;
     }
     THREAD.with(|cell| cell.borrow().current)
+}
+
+/// RAII timer for a sampled (1-in-16) exclusive child of the async interpreter dispatch scopes.
+/// Nested normal boot scopes pause the sampled timer just as they pause exclusive parent scopes.
+#[derive(Debug)]
+pub struct SampledScope {
+    bucket: usize,
+}
+
+impl Drop for SampledScope {
+    fn drop(&mut self) {
+        THREAD.with(|cell| {
+            let mut state = cell.borrow_mut();
+            if state.sampled == Some(self.bucket) {
+                if state.sampled_pause_depth == 0 {
+                    let elapsed = u64::try_from(
+                        Instant::now()
+                            .saturating_duration_since(state.sampled_since)
+                            .as_nanos(),
+                    )
+                    .unwrap_or(u64::MAX);
+                    add_sampled_time(self.bucket, elapsed, state.is_main);
+                }
+                state.sampled = None;
+                state.sampled_pause_depth = 0;
+            }
+        });
+    }
+}
+
+/// Starts one of the sampled async-interpreter dispatch timers, or returns `None` for the other
+/// 15 of every 16 occurrences. The sampled timer uses its own state and does not alter the normal
+/// exclusive scope accounting.
+#[inline]
+#[must_use]
+pub fn sample_scope(bucket: SampledBucket) -> Option<SampledScope> {
+    if !enabled() {
+        return None;
+    }
+    let index = bucket as usize;
+    let tick = SAMPLE_TICKS[index].fetch_add(1, Ordering::Relaxed);
+    if tick % SAMPLE_EVERY != 0 {
+        return None;
+    }
+    let mut started = false;
+    THREAD.with(|cell| {
+        let mut state = cell.borrow_mut();
+        if state.sampled.is_none() {
+            let now = Instant::now();
+            state.sampled = Some(index);
+            state.sampled_since = now;
+            state.sampled_pause_depth = 0;
+            started = true;
+        }
+    });
+    if !started {
+        return None;
+    }
+    SAMPLED_COUNT[index].fetch_add(1, Ordering::Relaxed);
+    Some(SampledScope { bucket: index })
+}
+
+/// Records a `cold_uncompiled_target` slow entry with its classification at entry time and a
+/// lazily materialized `Class.method` label for the top-10 table.
+pub fn record_cold_uncompiled_target(
+    method_key: usize,
+    permanently_ineligible: bool,
+    async_pending: bool,
+    name: impl FnOnce() -> String,
+) {
+    if !enabled() {
+        return;
+    }
+    let class = if permanently_ineligible {
+        0
+    } else if async_pending {
+        1
+    } else {
+        2
+    };
+    COLD_TARGET_CLASS_COUNTS[class].fetch_add(1, Ordering::Relaxed);
+    let targets = COLD_TARGETS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = targets
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(entry) = map.get_mut(&method_key) {
+        entry.calls[class] = entry.calls[class].saturating_add(1);
+    } else {
+        let mut calls = [0u64; COLD_TARGET_CLASSES];
+        calls[class] = 1;
+        map.insert(
+            method_key,
+            ColdTargetEntry {
+                name: name(),
+                calls,
+            },
+        );
+    }
+}
+
+/// Counts one intrinsic path by group and method pointer; materializes the name once per method.
+pub fn record_dispatch_intrinsic(method_key: usize, name: impl FnOnce() -> String) {
+    record_intrinsic_hit(INTRINSIC_GROUP_DISPATCH, method_key, name);
+}
+
+/// Counts one intrinsic path inside an `interp_dispatch` child scope.
+pub fn record_interp_intrinsic(method_key: usize, name: impl FnOnce() -> String) {
+    record_intrinsic_hit(INTRINSIC_GROUP_INTERP, method_key, name);
+}
+
+fn record_intrinsic_hit(group: u8, method_key: usize, name: impl FnOnce() -> String) {
+    if !enabled() {
+        return;
+    }
+    let names = INTRINSIC_NAMES.get_or_init(DashMap::new);
+    let entry = names
+        .entry((group, method_key))
+        .or_insert_with(|| HotNameEntry {
+            name: name(),
+            calls: AtomicU64::new(0),
+            main_calls: AtomicU64::new(0),
+            time_ns: AtomicU64::new(0),
+            main_time_ns: AtomicU64::new(0),
+        });
+    entry.calls.fetch_add(1, Ordering::Relaxed);
+    if THREAD.with(|cell| cell.borrow().is_main) {
+        entry.main_calls.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+fn record_intrinsic_time((group, method_key): (u8, usize), elapsed_ns: u64, is_main: bool) {
+    if !enabled() {
+        return;
+    }
+    if let Some(names) = INTRINSIC_NAMES.get()
+        && let Some(entry) = names.get(&(group, method_key))
+    {
+        entry.time_ns.fetch_add(elapsed_ns, Ordering::Relaxed);
+        if is_main {
+            entry.main_time_ns.fetch_add(elapsed_ns, Ordering::Relaxed);
+        }
+    }
 }
 
 /// Starts an inclusive timer that may span an `.await`.
@@ -298,6 +592,94 @@ pub fn write_snapshot(vm: &VM, path: &Path) -> std::io::Result<()> {
             "  {name:<32} {}",
             count.load(Ordering::Relaxed)
         );
+    }
+    let _ = writeln!(
+        out,
+        "--- cold_uncompiled_target classes (counted at entry; async_pending wins after rejected is false) ---"
+    );
+    for (name, count) in COLD_TARGET_CLASS_NAMES
+        .iter()
+        .zip(COLD_TARGET_CLASS_COUNTS.iter())
+    {
+        let _ = writeln!(out, "  {name:<34} {}", count.load(Ordering::Relaxed));
+    }
+    if let Some(targets) = COLD_TARGETS.get() {
+        let map = targets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut rows: Vec<(u64, &str, [u64; COLD_TARGET_CLASSES])> = map
+            .values()
+            .map(|entry| {
+                (
+                    entry.calls.iter().sum::<u64>(),
+                    entry.name.as_str(),
+                    entry.calls,
+                )
+            })
+            .collect();
+        rows.sort_unstable_by(|left, right| right.0.cmp(&left.0).then_with(|| left.1.cmp(right.1)));
+        let _ = writeln!(
+            out,
+            "--- top 10 cold/uncompiled target methods (distinct methods={}) ---",
+            rows.len()
+        );
+    for (calls, name, classes) in rows.into_iter().take(10) {
+            let _ = writeln!(
+                out,
+                "  {calls:<10} [ineligible={} pending={} eligible={}] {name}",
+                classes[0], classes[1], classes[2]
+            );
+        }
+    }
+    if let Some(names) = INTRINSIC_NAMES.get() {
+        for (group, label) in [
+            (INTRINSIC_GROUP_DISPATCH, "dispatch_intrinsic"),
+            (INTRINSIC_GROUP_INTERP, "interp_intrinsic"),
+        ] {
+            let mut rows: Vec<(u64, u64, String)> = names
+                .iter()
+                .filter(|entry| entry.key().0 == group)
+                .map(|entry| {
+                    let entry = entry.value();
+                    (
+                        entry.main_time_ns.load(Ordering::Relaxed),
+                        entry.main_calls.load(Ordering::Relaxed),
+                        entry.name.clone(),
+                    )
+                })
+                .collect();
+            if rows.is_empty() {
+                continue;
+            }
+            rows.sort_unstable_by(|left, right| {
+                right.0.cmp(&left.0).then_with(|| left.2.cmp(&right.2))
+            });
+            let _ = writeln!(
+                out,
+                "--- top 15 {label} methods by exclusive main-thread time (distinct={}) ---",
+                rows.len()
+            );
+            for (time_ns, calls, name) in rows.iter().take(15) {
+                let _ = writeln!(
+                    out,
+                    "  {:10.3} ms  {:>10} calls  {name}",
+                    *time_ns as f64 / 1.0e6,
+                    calls
+                );
+            }
+            rows.sort_unstable_by(|left, right| {
+                right.1.cmp(&left.1).then_with(|| left.2.cmp(&right.2))
+            });
+            let _ = writeln!(out, "--- top 15 {label} methods by main-thread call count ---");
+            for (time_ns, calls, name) in rows.iter().take(15) {
+                let _ = writeln!(
+                    out,
+                    "  {:>10} calls  {:10.3} ms  {name}",
+                    calls,
+                    *time_ns as f64 / 1.0e6
+                );
+            }
+        }
     }
     let metrics = vm.metrics();
     let _ = writeln!(

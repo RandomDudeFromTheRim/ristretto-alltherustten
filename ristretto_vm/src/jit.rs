@@ -3249,6 +3249,22 @@ impl Compiler {
             .is_some_and(|entry| entry.function.is_none())
     }
 
+    /// Returns whether this method has an async Tier-1 compilation currently in flight.
+    #[cfg(all(
+        not(target_family = "wasm"),
+        target_endian = "little",
+        target_pointer_width = "64",
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_os = "dragonfly",
+            target_os = "solaris"
+        ))
+    ))]
+    pub(crate) fn is_tier1_async_in_flight(&self, method: &Arc<Method>) -> bool {
+        self.tier1_async_in_flight.contains(&cache_key(method))
+    }
+
     /// Tiered lookup / compilation for the production flat-heap fast JIT tier.
     ///
     /// When tiered batch compilation is enabled, compiles immediately for entry points
