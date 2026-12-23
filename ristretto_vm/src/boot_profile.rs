@@ -85,6 +85,30 @@ pub enum SampledBucket {
     InterpDispatchStack = 2,
 }
 
+/// Original boundary kind passed to `Frame::resume_batch`.
+#[derive(Clone, Copy, Debug)]
+#[repr(usize)]
+pub enum ResumeBoundaryKind {
+    Complete = 0,
+    ReturnFrame = 1,
+    Async = 2,
+    Yield = 3,
+    Fault = 4,
+}
+
+const RESUME_BOUNDARY_KINDS: usize = 5;
+const RESUME_BOUNDARY_NAMES: [&str; RESUME_BOUNDARY_KINDS] = [
+    "complete",
+    "return_frame",
+    "async",
+    "yield",
+    "fault",
+];
+static RESUME_BOUNDARY_COUNTS: [AtomicU64; RESUME_BOUNDARY_KINDS] =
+    [const { AtomicU64::new(0) }; RESUME_BOUNDARY_KINDS];
+static RESUME_BOUNDARY_MAIN: [AtomicU64; RESUME_BOUNDARY_KINDS] =
+    [const { AtomicU64::new(0) }; RESUME_BOUNDARY_KINDS];
+
 const SAMPLED_BUCKETS: usize = 3;
 const SAMPLE_EVERY: u64 = 16;
 const SAMPLED_NAMES: [&str; SAMPLED_BUCKETS] = [
@@ -164,6 +188,7 @@ struct ColdTargetEntry {
 }
 
 static COLD_TARGETS: OnceLock<Mutex<HashMap<usize, ColdTargetEntry>>> = OnceLock::new();
+static PARK_STACKS: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
 
 struct HotNameEntry {
     name: String,
@@ -180,6 +205,7 @@ static INTRINSIC_NAMES: OnceLock<DashMap<(u8, usize), HotNameEntry>> = OnceLock:
 #[derive(Debug)]
 struct ThreadState {
     current: Option<usize>,
+    current_tag: Option<(u8, usize)>,
     since: Instant,
     is_main: bool,
     sampled: Option<usize>,
@@ -190,6 +216,7 @@ struct ThreadState {
 thread_local! {
     static THREAD: RefCell<ThreadState> = RefCell::new(ThreadState {
         current: None,
+        current_tag: None,
         since: Instant::now(),
         is_main: false,
         sampled: None,
@@ -218,6 +245,7 @@ pub fn start_window() {
         let mut state = state.borrow_mut();
         state.is_main = true;
         state.current = None;
+        state.current_tag = None;
         state.since = now;
         state.sampled = None;
         state.sampled_since = now;
@@ -241,6 +269,17 @@ pub fn record_invoke_slow_reason(reason: InvokeSlowReason) {
     }
 }
 
+/// Counts one boundary kind entering `resume_batch` (all threads and main).
+#[inline]
+pub fn record_resume_boundary(kind: ResumeBoundaryKind) {
+    if enabled() {
+        RESUME_BOUNDARY_COUNTS[kind as usize].fetch_add(1, Ordering::Relaxed);
+        if THREAD.with(|cell| cell.borrow().is_main) {
+            RESUME_BOUNDARY_MAIN[kind as usize].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
 fn add_time(bucket: usize, elapsed_ns: u64, is_main: bool) {
     ALL_NS[bucket].fetch_add(elapsed_ns, Ordering::Relaxed);
     if is_main {
@@ -259,13 +298,11 @@ fn add_sampled_time(bucket: usize, elapsed_ns: u64, is_main: bool) {
 #[derive(Debug)]
 pub struct BootScope {
     previous: Option<usize>,
-    timed_intrinsic: Option<(u8, usize)>,
+    previous_tag: Option<(u8, usize)>,
 }
 
 impl Drop for BootScope {
     fn drop(&mut self) {
-        let mut tagged_elapsed = None;
-        let mut tagged_main = false;
         THREAD.with(|cell| {
             let mut state = cell.borrow_mut();
             let now = Instant::now();
@@ -274,11 +311,11 @@ impl Drop for BootScope {
             if let Some(current) = state.current {
                 add_time(current, elapsed, state.is_main);
             }
-            if self.timed_intrinsic.is_some() {
-                tagged_elapsed = Some(elapsed);
-                tagged_main = state.is_main;
+            if let Some((group, method_key)) = state.current_tag {
+                record_intrinsic_time((group, method_key), elapsed, state.is_main);
             }
             state.current = self.previous;
+            state.current_tag = self.previous_tag;
             state.since = now;
             if state.sampled.is_some() && state.sampled_pause_depth > 0 {
                 state.sampled_pause_depth -= 1;
@@ -287,9 +324,6 @@ impl Drop for BootScope {
                 }
             }
         });
-        if let (Some(tag), Some(elapsed)) = (self.timed_intrinsic, tagged_elapsed) {
-            record_intrinsic_time(tag, elapsed, tagged_main);
-        }
     }
 }
 
@@ -333,9 +367,14 @@ fn enter_tagged(bucket: BootBucket, timed_intrinsic: Option<(u8, usize)>) -> Opt
             let elapsed = u64::try_from(now.saturating_duration_since(state.since).as_nanos())
                 .unwrap_or(u64::MAX);
             add_time(current, elapsed, state.is_main);
+            if let Some((group, method_key)) = state.current_tag {
+                record_intrinsic_time((group, method_key), elapsed, state.is_main);
+            }
         }
         let previous = state.current;
+        let previous_tag = state.current_tag;
         state.current = Some(index);
+        state.current_tag = timed_intrinsic;
         state.since = now;
         if let Some(sampled) = state.sampled {
             if state.sampled_pause_depth == 0 {
@@ -349,7 +388,7 @@ fn enter_tagged(bucket: BootBucket, timed_intrinsic: Option<(u8, usize)>) -> Opt
         }
         Some(BootScope {
             previous,
-            timed_intrinsic,
+            previous_tag,
         })
     })
 }
@@ -366,6 +405,25 @@ pub fn current_bucket() -> Option<usize> {
         return None;
     }
     THREAD.with(|cell| cell.borrow().current)
+}
+
+/// Whether the current OS thread is the launcher's main thread for boot profiling.
+#[inline]
+#[must_use]
+pub fn is_main_thread() -> bool {
+    THREAD.with(|cell| cell.borrow().is_main)
+}
+
+/// Records a main-thread Java stack observed at an `Unsafe.park` intrinsic entry.
+pub fn record_park_stack(stack: String) {
+    if !enabled() {
+        return;
+    }
+    let stacks = PARK_STACKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = stacks
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *map.entry(stack).or_insert(0) += 1;
 }
 
 /// RAII timer for a sampled (1-in-16) exclusive child of the async interpreter dispatch scopes.
@@ -593,6 +651,22 @@ pub fn write_snapshot(vm: &VM, path: &Path) -> std::io::Result<()> {
             count.load(Ordering::Relaxed)
         );
     }
+    let _ = writeln!(out, "--- resume_batch boundary kinds (all-thread / main-thread counts) ---");
+    for (name, all) in RESUME_BOUNDARY_NAMES
+        .iter()
+        .zip(RESUME_BOUNDARY_COUNTS.iter())
+    {
+        let _ = writeln!(
+            out,
+            "  {name:<20} all={} main={}",
+            all.load(Ordering::Relaxed),
+            RESUME_BOUNDARY_MAIN[RESUME_BOUNDARY_NAMES
+                .iter()
+                .position(|candidate| candidate == name)
+                .unwrap_or(0)]
+            .load(Ordering::Relaxed)
+        );
+    }
     let _ = writeln!(
         out,
         "--- cold_uncompiled_target classes (counted at entry; async_pending wins after rejected is false) ---"
@@ -629,6 +703,20 @@ pub fn write_snapshot(vm: &VM, path: &Path) -> std::io::Result<()> {
                 "  {calls:<10} [ineligible={} pending={} eligible={}] {name}",
                 classes[0], classes[1], classes[2]
             );
+        }
+    }
+    if let Some(stacks) = PARK_STACKS.get() {
+        let map = stacks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut rows: Vec<(u64, &str)> = map
+            .iter()
+            .map(|(stack, count)| (*count, stack.as_str()))
+            .collect();
+        rows.sort_unstable_by(|left, right| right.0.cmp(&left.0).then_with(|| left.1.cmp(right.1)));
+        let _ = writeln!(out, "--- main-thread Unsafe.park Java stack signatures (calls={}) ---", rows.iter().map(|r| r.0).sum::<u64>());
+        for (count, stack) in rows.into_iter().take(15) {
+            let _ = writeln!(out, "  {count:<6} {stack}");
         }
     }
     if let Some(names) = INTRINSIC_NAMES.get() {

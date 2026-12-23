@@ -872,6 +872,28 @@ impl Thread {
                     method_key,
                     || format!("{}.{}", class.name(), method.name()),
                 );
+                if class.name() == "jdk/internal/misc/Unsafe"
+                    && method.name() == "park"
+                    && crate::boot_profile::is_main_thread()
+                {
+                    let stack = self
+                        .stack
+                        .read()
+                        .entries
+                        .iter()
+                        .rev()
+                        .take(8)
+                        .map(|entry| {
+                            format!(
+                                "{}.{}",
+                                entry.frame.class().name(),
+                                entry.frame.method().name()
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" <- ");
+                    crate::boot_profile::record_park_stack(stack);
+                }
                 crate::boot_profile::enter_interp_intrinsic(method_key)
             } else {
                 None
@@ -1859,6 +1881,18 @@ impl Thread {
                 } else {
                     None
                 };
+                if crate::boot_profile::enabled() {
+                    let kind = match &boundary {
+                        BatchExit::Complete(_) => crate::boot_profile::ResumeBoundaryKind::Complete,
+                        BatchExit::ReturnFrame(_) => {
+                            crate::boot_profile::ResumeBoundaryKind::ReturnFrame
+                        }
+                        BatchExit::Async(_) => crate::boot_profile::ResumeBoundaryKind::Async,
+                        BatchExit::Yield => crate::boot_profile::ResumeBoundaryKind::Yield,
+                        BatchExit::Fault(_) => crate::boot_profile::ResumeBoundaryKind::Fault,
+                    };
+                    crate::boot_profile::record_resume_boundary(kind);
+                }
                 let boot_resume_sample = crate::boot_profile::enter(
                     crate::boot_profile::BootBucket::InterpResumeBatch,
                 );
