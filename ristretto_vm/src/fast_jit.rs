@@ -1151,6 +1151,56 @@ pub(crate) async fn execute_fast(
     Ok(return_val)
 }
 
+/// Maximum nesting of direct compiled calls made from a synchronous Register-VM batch.
+#[cfg(not(target_family = "wasm"))]
+const MAX_REG_VM_DIRECT_FAST_DEPTH: usize = 8;
+
+#[cfg(not(target_family = "wasm"))]
+thread_local! {
+    static REG_VM_DIRECT_FAST_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether the warm-cache/depth preconditions for a direct Register-VM -> FastFunction call hold.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn can_try_execute_fast_sync(vm: &VM) -> bool {
+    vm.cached_object_array_type_id() != 0
+        && !vm.is_vector_support_loaded()
+        && REG_VM_DIRECT_FAST_DEPTH.with(std::cell::Cell::get) < MAX_REG_VM_DIRECT_FAST_DEPTH
+}
+
+/// Attempts a single-poll native call into a compiled `FastFunction` when the JavaStack write
+/// lock is not held. `execute_fast` has no suspension point after the Object[] type id is cached
+/// when VectorSupport is not loaded. A call that needs any other path returns `None` and falls
+/// back through the normal `Complete(Call)` boundary.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn try_execute_fast_sync(
+    function: &Arc<FastFunction>,
+    parameters: &[Value],
+    gc: &Arc<GarbageCollector>,
+    vm: &Arc<VM>,
+    thread: &Arc<Thread>,
+) -> Option<Result<Option<Value>>> {
+    if !can_try_execute_fast_sync(vm.as_ref()) {
+        return None;
+    }
+    let depth = REG_VM_DIRECT_FAST_DEPTH.with(std::cell::Cell::get);
+    REG_VM_DIRECT_FAST_DEPTH.with(|cell| cell.set(depth + 1));
+    struct DepthGuard;
+    impl Drop for DepthGuard {
+        fn drop(&mut self) {
+            REG_VM_DIRECT_FAST_DEPTH.with(|cell| cell.set(cell.get().saturating_sub(1)));
+        }
+    }
+    let _guard = DepthGuard;
+    let mut future = Box::pin(execute_fast(function, parameters, gc, vm, thread));
+    let waker = std::task::Waker::noop();
+    let mut context = std::task::Context::from_waker(waker);
+    match future.as_mut().poll(&mut context) {
+        std::task::Poll::Ready(result) => Some(result),
+        std::task::Poll::Pending => None,
+    }
+}
+
 /// Executes an OSR-compiled [`FastFunction`] (`FastCompiler::compile_osr`) starting directly at
 /// a hot loop header using the thread's live JVM local variable buffer (`raw_locals`), keeping
 /// all live managed references rooted via `rooted_refs`.

@@ -216,6 +216,10 @@ pub(crate) struct RegFrameEntry {
 pub(crate) struct RegWindow {
     pub(crate) regs: Vec<FrameValue>,
     pub(crate) frames: Vec<RegFrameEntry>,
+    /// Set after a direct synchronous compiled-call result is written into the top register frame.
+    pub(crate) resume_after_direct_fast: bool,
+    /// Outer register window parked while a direct compiled call runs without the JavaStack lock.
+    pub(crate) parked: Option<Box<RegWindow>>,
 }
 
 impl RegWindow {
@@ -228,6 +232,9 @@ impl RegWindow {
             {
                 visitor(href.0);
             }
+        }
+        if let Some(parked) = &self.parked {
+            parked.visit_roots(visitor);
         }
     }
 }

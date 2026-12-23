@@ -132,9 +132,10 @@ pub enum RegInvokeOutcome {
     SyncIntrinsicFastMiss = 14,
     ColdCallBoundary = 15,
     SyncDispatchResolved = 16,
+    SyncFastFunctionCall = 17,
 }
 
-const REG_INVOKE_OUTCOMES: usize = 17;
+const REG_INVOKE_OUTCOMES: usize = 18;
 const REG_INVOKE_OUTCOME_NAMES: [&str; REG_INVOKE_OUTCOMES] = [
     "ic_hit",
     "missing_method_ref",
@@ -153,15 +154,52 @@ const REG_INVOKE_OUTCOME_NAMES: [&str; REG_INVOKE_OUTCOMES] = [
     "sync_intrinsic_fast_miss",
     "cold_call_boundary",
     "sync_dispatch_resolved",
+    "sync_fast_function_call",
 ];
 static REG_INVOKE_OUTCOME_COUNTS: [AtomicU64; REG_INVOKE_OUTCOMES] =
     [const { AtomicU64::new(0) }; REG_INVOKE_OUTCOMES];
+
+/// Why the Register-VM left its synchronous batch at the cold-call boundary.
+#[derive(Clone, Copy, Debug)]
+#[repr(usize)]
+pub enum ColdCallBoundaryKind {
+    CompiledFast = 0,
+    UncompiledEligible = 1,
+    Rejected = 2,
+    IntrinsicSlow = 3,
+    Native = 4,
+    Synchronized = 5,
+    Abstract = 6,
+    NoCompiler = 7,
+}
+
+const COLD_CALL_BOUNDARY_KINDS: usize = 8;
+const COLD_CALL_BOUNDARY_NAMES: [&str; COLD_CALL_BOUNDARY_KINDS] = [
+    "compiled_fast_function",
+    "uncompiled_eligible",
+    "permanently_rejected",
+    "intrinsic_slow_not_fast",
+    "native",
+    "synchronized",
+    "abstract",
+    "no_compiler",
+];
+static COLD_CALL_BOUNDARY_COUNTS: [AtomicU64; COLD_CALL_BOUNDARY_KINDS] =
+    [const { AtomicU64::new(0) }; COLD_CALL_BOUNDARY_KINDS];
 
 /// Counts one Register-VM invoke outcome. No-op unless boot profiling is enabled.
 #[inline]
 pub fn record_reg_invoke_outcome(outcome: RegInvokeOutcome) {
     if enabled() {
         REG_INVOKE_OUTCOME_COUNTS[outcome as usize].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Counts why one Register-VM invoke reached the cold `BatchExit::Complete(Call)` boundary.
+#[inline]
+pub fn record_cold_call_boundary(kind: ColdCallBoundaryKind) {
+    if enabled() {
+        COLD_CALL_BOUNDARY_COUNTS[kind as usize].fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -792,6 +830,13 @@ pub fn write_snapshot(vm: &VM, path: &Path) -> std::io::Result<()> {
     for (name, count) in REG_INVOKE_OUTCOME_NAMES
         .iter()
         .zip(REG_INVOKE_OUTCOME_COUNTS.iter())
+    {
+        let _ = writeln!(out, "  {name:<32} {}", count.load(Ordering::Relaxed));
+    }
+    let _ = writeln!(out, "--- Register-VM cold call boundary targets ---");
+    for (name, count) in COLD_CALL_BOUNDARY_NAMES
+        .iter()
+        .zip(COLD_CALL_BOUNDARY_COUNTS.iter())
     {
         let _ = writeln!(out, "  {name:<32} {}", count.load(Ordering::Relaxed));
     }

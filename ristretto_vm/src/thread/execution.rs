@@ -1477,6 +1477,86 @@ impl Thread {
                     crate::reg_vm::RegBatchOutcome::RootReturn(None) => {
                         BatchExit::Complete(ExecutionResult::Return(None))
                     }
+                    #[cfg(not(target_family = "wasm"))]
+                    crate::reg_vm::RegBatchOutcome::DirectFastCall {
+                        function,
+                        arguments,
+                        current_pc,
+                        next_pc,
+                        ret_dst,
+                        fallback_call,
+                    } => {
+                        // A compiled FastFunction may take a slow path that needs the JavaStack
+                        // lock. Release it for the call, then resume the saved register window.
+                        // Park the window inside thread.stack so its root slots are still scanned
+                        // while the nested execution uses the active (empty) register window.
+                        let active_window = std::mem::take(&mut stack.reg_window);
+                        stack.reg_window.parked = Some(Box::new(active_window));
+                        drop(stack);
+                        let vm_arc = self.vm()?;
+                        let thread_arc = self.weak_self().upgrade().ok_or_else(|| {
+                            InternalError("Call stack is not available".to_owned())
+                        })?;
+                        let direct_result = crate::fast_jit::try_execute_fast_sync(
+                            &function,
+                            &arguments,
+                            vm.garbage_collector(),
+                            &vm_arc,
+                            &thread_arc,
+                        );
+                        stack = self.stack.write();
+                        let Some(saved_window) = stack.reg_window.parked.take() else {
+                            return Err(InternalError(
+                                "Parked Register VM window unexpectedly missing".to_owned(),
+                            ));
+                        };
+                        stack.reg_window = *saved_window;
+                        match direct_result {
+                            Some(Ok(return_value)) => {
+                                let Some(top) = stack.reg_window.frames.last_mut() else {
+                                    return Err(InternalError(
+                                        "Register VM frame stack unexpectedly empty".to_owned(),
+                                    ));
+                                };
+                                top.pc = next_pc;
+                                let base = top.reg_base;
+                                if let (Some(value), Some(dst)) = (return_value, ret_dst) {
+                                    let value = FrameValue::from_value(&value);
+                                    if let Some(slot) = stack
+                                        .reg_window
+                                        .regs
+                                        .get_mut(base + usize::from(dst))
+                                    {
+                                        *slot = value;
+                                    }
+                                }
+                                stack.reg_window.resume_after_direct_fast = true;
+                                continue;
+                            }
+                            Some(Err(error)) => {
+                                crate::reg_vm::exec::materialize_to_java_stack(
+                                    self,
+                                    vm,
+                                    &mut stack,
+                                    current_pc,
+                                    0,
+                                )?;
+                                return Ok(InterpreterExit::Boundary(BatchExit::Fault(error)));
+                            }
+                            None => {
+                                crate::reg_vm::exec::materialize_to_java_stack(
+                                    self,
+                                    vm,
+                                    &mut stack,
+                                    current_pc,
+                                    0,
+                                )?;
+                                return Ok(InterpreterExit::Boundary(
+                                    BatchExit::Complete(ExecutionResult::Call(fallback_call)),
+                                ));
+                            }
+                        }
+                    }
                     crate::reg_vm::RegBatchOutcome::Exit(exit) => exit,
                     #[cfg(any(
                         target_family = "wasm",

@@ -22,7 +22,7 @@ use crate::{Frame, Result, VM};
 use ristretto_classfile::attributes::Instruction;
 use ristretto_classfile::{BaseType, MethodAccessFlags};
 use ristretto_classloader::gc_object::{flat_array_alloc_size, primitive_array_type_info};
-use ristretto_classloader::{Class, FastArrayAccess, FastRefStore, Method, ResolvedMethod};
+use ristretto_classloader::{Class, FastArrayAccess, FastRefStore, Method, ResolvedMethod, Value};
 use ristretto_gc::{
     GarbageCollector, HeapRef, TYPE_ID_CHAR_ARRAY, TYPE_ID_DOUBLE_ARRAY, TYPE_ID_FLOAT_ARRAY,
     TYPE_ID_INT_ARRAY, TYPE_ID_LONG_ARRAY, TYPE_ID_SHORT_ARRAY,
@@ -55,6 +55,17 @@ pub(crate) enum RegBatchOutcome {
     /// Method could not use Register-VM (e.g. `jsr`/`ret` or non-canonical resume cursor);
     /// caller should fall back to the stack-based interpreter for this frame.
     UseStackInterpreter,
+    /// A compiled target was selected with the stack lock held; the caller must release the
+    /// lock and execute the returned FastFunction synchronously, then resume this register window.
+    #[cfg(not(target_family = "wasm"))]
+    DirectFastCall {
+        function: Arc<ristretto_jit::fast::FastFunction>,
+        arguments: Vec<Value>,
+        current_pc: usize,
+        next_pc: usize,
+        ret_dst: Option<u8>,
+        fallback_call: MethodCall,
+    },
     /// Root frame returned cleanly with an optional unrooted [`FrameValue`] (`None` = `void`).
     RootReturn(Option<FrameValue>),
     /// Hit a cold boundary (`Async`, `Fault`, `Yield`, or `Complete(Call)` for JIT/sync/native)
@@ -353,7 +364,7 @@ fn collect_sync_stack(
 /// Materializes all active Register-VM frames back into `stack.entries` (preserving exact JVM
 /// instruction indices, locals, operand stacks, and `used_slots` accounting) and clears
 /// `stack.reg_window`.
-fn materialize_to_java_stack(
+pub(crate) fn materialize_to_java_stack(
     thread: &Thread,
     vm: &VM,
     stack: &mut JavaStack,
@@ -480,76 +491,87 @@ pub(crate) fn execute_reg_batch<const ACCOUNT: bool>(
         .compiler()
         .is_none_or(crate::jit::Compiler::is_interpreted);
 
-    // Inspect top `StackEntry` and validate Register-VM eligibility.
-    let (root_class, root_method, root_cached, start_pc) = {
-        let Some(entry) = stack.entries.last() else {
+    let start_pc = if stack.reg_window.resume_after_direct_fast {
+        // A direct compiled call completed after releasing this JavaStack write guard. Its return
+        // value and next PC were installed by the caller; resume the live register window in place.
+        stack.reg_window.resume_after_direct_fast = false;
+        let Some(top) = stack.reg_window.frames.last() else {
             return Ok(RegBatchOutcome::UseStackInterpreter);
         };
-        let Some(state) = entry.state.as_ref() else {
-            return Ok(RegBatchOutcome::UseStackInterpreter);
+        top.pc
+    } else {
+        // Inspect top `StackEntry` and validate Register-VM eligibility.
+        let (root_class, root_method, root_cached, start_pc) = {
+            let Some(entry) = stack.entries.last() else {
+                return Ok(RegBatchOutcome::UseStackInterpreter);
+            };
+            let Some(state) = entry.state.as_ref() else {
+                return Ok(RegBatchOutcome::UseStackInterpreter);
+            };
+            if !state.stack.is_unpinned_sync() {
+                return Ok(RegBatchOutcome::UseStackInterpreter);
+            }
+            let Some(cached) = reg_cache.get_or_lower(vm, entry.frame.class(), entry.frame.method())
+            else {
+                return Ok(RegBatchOutcome::UseStackInterpreter);
+            };
+            let cur_jvm_idx = entry.frame.instruction_index_raw();
+            let cur_sp = state.stack.as_frame_slice().len();
+            let Some(start_pc) = cached.program.entry_pc(cur_jvm_idx, cur_sp) else {
+                return Ok(RegBatchOutcome::UseStackInterpreter);
+            };
+            (
+                entry.frame.class().clone(),
+                entry.frame.method().clone(),
+                cached,
+                start_pc,
+            )
         };
-        if !state.stack.is_unpinned_sync() {
-            return Ok(RegBatchOutcome::UseStackInterpreter);
-        }
-        let Some(cached) = reg_cache.get_or_lower(vm, entry.frame.class(), entry.frame.method())
-        else {
-            return Ok(RegBatchOutcome::UseStackInterpreter);
-        };
-        let cur_jvm_idx = entry.frame.instruction_index_raw();
-        let cur_sp = state.stack.as_frame_slice().len();
-        let Some(start_pc) = cached.program.entry_pc(cur_jvm_idx, cur_sp) else {
-            return Ok(RegBatchOutcome::UseStackInterpreter);
-        };
-        (
-            entry.frame.class().clone(),
-            entry.frame.method().clone(),
-            cached,
-            start_pc,
-        )
-    };
 
-    // Load root frame's locals and operand stack into `stack.reg_window.regs[0..num_regs]`.
-    {
-        let num_regs = usize::from(root_cached.program.num_regs);
-        let max_locals = usize::from(root_cached.program.max_locals);
-        stack.reg_window.regs.clear();
-        stack.reg_window.regs.resize(num_regs, FrameValue::Unused);
-        if let Some(entry) = stack.entries.last()
-            && let Some(state) = entry.state.as_ref()
+        // Load root frame's locals and operand stack into `stack.reg_window.regs[0..num_regs]`.
         {
-            let locals_in = state.locals.as_frame_slice();
-            let copy_l = locals_in.len().min(max_locals);
-            if let (Some(dst), Some(src)) = (
-                stack.reg_window.regs.get_mut(..copy_l),
-                locals_in.get(..copy_l),
-            ) {
-                dst.copy_from_slice(src);
+            let num_regs = usize::from(root_cached.program.num_regs);
+            let max_locals = usize::from(root_cached.program.max_locals);
+            stack.reg_window.regs.clear();
+            stack.reg_window.regs.resize(num_regs, FrameValue::Unused);
+            if let Some(entry) = stack.entries.last()
+                && let Some(state) = entry.state.as_ref()
+            {
+                let locals_in = state.locals.as_frame_slice();
+                let copy_l = locals_in.len().min(max_locals);
+                if let (Some(dst), Some(src)) = (
+                    stack.reg_window.regs.get_mut(..copy_l),
+                    locals_in.get(..copy_l),
+                ) {
+                    dst.copy_from_slice(src);
+                }
+                let stack_in = state.stack.as_frame_slice();
+                let copy_s = stack_in.len().min(num_regs.saturating_sub(max_locals));
+                if let (Some(dst), Some(src)) = (
+                    stack
+                        .reg_window
+                        .regs
+                        .get_mut(max_locals..max_locals + copy_s),
+                    stack_in.get(..copy_s),
+                ) {
+                    dst.copy_from_slice(src);
+                }
             }
-            let stack_in = state.stack.as_frame_slice();
-            let copy_s = stack_in.len().min(num_regs.saturating_sub(max_locals));
-            if let (Some(dst), Some(src)) = (
-                stack
-                    .reg_window
-                    .regs
-                    .get_mut(max_locals..max_locals + copy_s),
-                stack_in.get(..copy_s),
-            ) {
-                dst.copy_from_slice(src);
-            }
+            stack.reg_window.frames.clear();
+            stack.reg_window.frames.push(RegFrameEntry {
+                class: root_class,
+                method: root_method,
+                cached: root_cached,
+                reg_base: 0,
+                pc: start_pc,
+                pending_call_args: 0,
+                caller_ret_dst: None,
+                has_return_type: false,
+                slots: 0,
+            });
         }
-        stack.reg_window.frames.clear();
-        stack.reg_window.frames.push(RegFrameEntry {
-            class: root_class,
-            method: root_method,
-            cached: root_cached,
-            reg_base: 0,
-            pc: start_pc,
-            pending_call_args: 0,
-            caller_ret_dst: None,
-            has_return_type: false,
-            slots: 0,
-        });
-    }
+        start_pc
+    };
 
     let mut ticks_remaining = REG_VM_BATCH_TICKS;
     let mut pc = start_pc;
@@ -663,7 +685,7 @@ pub(crate) fn execute_reg_batch<const ACCOUNT: bool>(
     }
 
     let mut cur_cached: Arc<CachedRegMethod> = Arc::clone(&cur_frame!().cached);
-    let mut cur_base: usize = 0;
+    let mut cur_base: usize = cur_frame!().reg_base;
 
     loop {
         let cur_prog = &cur_cached.program;
@@ -2089,9 +2111,7 @@ pub(crate) fn execute_reg_batch<const ACCOUNT: bool>(
                 {
                     let mut arg_vals = [FrameValue::Unused; 8];
                     for (slot, &r) in arg_vals.iter_mut().zip(arg_regs.iter()) {
-                        *slot = *stack
-                            .reg_window
-                            .regs
+                        *slot = *regs
                             .get(cur_base + usize::from(r))
                             .unwrap_or(&FrameValue::Unused);
                     }
@@ -2215,6 +2235,63 @@ pub(crate) fn execute_reg_batch<const ACCOUNT: bool>(
                 crate::boot_profile::record_reg_invoke_outcome(
                     crate::boot_profile::RegInvokeOutcome::ColdCallBoundary,
                 );
+                let boundary_kind = if intrinsic.is_some() {
+                    crate::boot_profile::ColdCallBoundaryKind::IntrinsicSlow
+                } else if target_method.is_native() {
+                    crate::boot_profile::ColdCallBoundaryKind::Native
+                } else if target_method.is_abstract() {
+                    crate::boot_profile::ColdCallBoundaryKind::Abstract
+                } else if target_method
+                    .access_flags()
+                    .contains(MethodAccessFlags::SYNCHRONIZED)
+                {
+                    crate::boot_profile::ColdCallBoundaryKind::Synchronized
+                } else if let Some(compiler) = vm.compiler() {
+                    if compiler.lookup_fast_compiled(&target_method).is_some() {
+                        crate::boot_profile::ColdCallBoundaryKind::CompiledFast
+                    } else if compiler.is_fast_rejected(&target_class, &target_method) {
+                        crate::boot_profile::ColdCallBoundaryKind::Rejected
+                    } else {
+                        crate::boot_profile::ColdCallBoundaryKind::UncompiledEligible
+                    }
+                } else {
+                    crate::boot_profile::ColdCallBoundaryKind::NoCompiler
+                };
+                crate::boot_profile::record_cold_call_boundary(boundary_kind);
+                #[cfg(not(target_family = "wasm"))]
+                if matches!(
+                    boundary_kind,
+                    crate::boot_profile::ColdCallBoundaryKind::CompiledFast
+                ) && !in_continuation
+                    && !thread.has_mounted_continuation()
+                    && !vm.is_debug_active()
+                    && crate::fast_jit::can_try_execute_fast_sync(vm)
+                    && let Some(compiler) = vm.compiler()
+                    && let Some(function) = compiler.lookup_fast_compiled(&target_method)
+                {
+                    let mut arguments = Vec::with_capacity(arg_len);
+                    for &arg_reg in arg_regs {
+                        arguments.push(rget!(arg_reg).into_value(Some(gc), None));
+                    }
+                    let fallback_call = MethodCall {
+                        class: target_class.clone(),
+                        method: target_method.clone(),
+                        intrinsic: IntrinsicBinding::Resolved(intrinsic),
+                        parameters: CallParameters::Stack(arg_len),
+                        has_return_type: site_info.has_return,
+                    };
+                    crate::boot_profile::record_reg_invoke_outcome(
+                        crate::boot_profile::RegInvokeOutcome::SyncFastFunctionCall,
+                    );
+                    return Ok(RegBatchOutcome::DirectFastCall {
+                        function,
+                        arguments,
+                        current_pc: pc,
+                        next_pc: pc + 1,
+                        ret_dst: site_info.dst,
+                        fallback_call,
+                    });
+                }
                 let has_return_type = site_info.has_return;
                 materialize_to_java_stack(thread, vm, stack, pc, 0)?;
                 return Ok(RegBatchOutcome::Exit(BatchExit::Complete(
@@ -2320,7 +2397,7 @@ pub(crate) fn execute_reg_batch<const ACCOUNT: bool>(
                         )));
                     };
                     return Ok(RegBatchOutcome::Exit(BatchExit::Fault(
-                        crate::Error::Throwable(ristretto_classloader::Value::Object(Some(obj))),
+                        crate::Error::Throwable(Value::Object(Some(obj))),
                     )));
                 }
                 materialize_to_java_stack(thread, vm, stack, pc, 0)?;
@@ -2389,8 +2466,8 @@ mod tests {
         max_stack: u16,
         max_locals: u16,
         code: Vec<Instruction>,
-        args: &[ristretto_classloader::Value],
-    ) -> Result<Option<ristretto_classloader::Value>> {
+        args: &[Value],
+    ) -> Result<Option<Value>> {
         let (class, method) =
             make_static_class(class_name, descriptor, max_stack, max_locals, code)?;
         thread.execute(&class, &method, args).await
@@ -2475,6 +2552,7 @@ mod tests {
                 FrameValue::Object(arr.heap_ref()),
             ],
             frames: Vec::new(),
+            ..RegWindow::default()
         };
         let mut visited = Vec::new();
         win.visit_roots(&mut |ptr| visited.push(ptr));
