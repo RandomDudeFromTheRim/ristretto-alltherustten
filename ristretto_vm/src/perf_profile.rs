@@ -23,6 +23,8 @@ static SAMPLE_TOTAL: AtomicU64 = AtomicU64::new(0);
 static SYNC_INTRINSIC_COUNTER: AtomicU64 = AtomicU64::new(0);
 static SYNC_INTRINSIC_SAMPLES: OnceLock<DashMap<String, AtomicU64>> = OnceLock::new();
 static MH_PLAN_EVENTS: OnceLock<DashMap<String, AtomicU64>> = OnceLock::new();
+static MH_PLAN_BUILD_CALLS: AtomicU64 = AtomicU64::new(0);
+static MH_PLAN_BUILD_NS: AtomicU64 = AtomicU64::new(0);
 
 #[inline]
 pub(crate) fn is_enabled() -> bool {
@@ -127,6 +129,12 @@ pub(crate) fn record_mh_plan_event(event: &str) {
     }
 }
 
+#[inline]
+pub(crate) fn record_mh_plan_build_ns(elapsed_ns: u64) {
+    MH_PLAN_BUILD_CALLS.fetch_add(1, Ordering::Relaxed);
+    MH_PLAN_BUILD_NS.fetch_add(elapsed_ns, Ordering::Relaxed);
+}
+
 pub(crate) fn record_thread_sample(frame_key: &str) {
     SAMPLE_TOTAL.fetch_add(1, Ordering::Relaxed);
     let map = SAMPLE_FRAMES.get_or_init(DashMap::new);
@@ -172,6 +180,17 @@ pub(crate) fn format_counters_report() -> String {
         for (event, count) in rows.into_iter().take(30) {
             let _ = writeln!(out, "  {count:<10} {event}");
         }
+        let build_calls = MH_PLAN_BUILD_CALLS.load(Ordering::Relaxed);
+        let build_ms = MH_PLAN_BUILD_NS.load(Ordering::Relaxed) / 1_000_000;
+        let build_avg_us = if build_calls > 0 {
+            (MH_PLAN_BUILD_NS.load(Ordering::Relaxed) / build_calls) / 1_000
+        } else {
+            0
+        };
+        let _ = writeln!(
+            out,
+            "  mh_plan_build_attempts={build_calls} mh_plan_build_total_ms={build_ms} mh_plan_build_avg_us={build_avg_us}"
+        );
     }
 
     if let Some(map) = FFI_STATS.get() {

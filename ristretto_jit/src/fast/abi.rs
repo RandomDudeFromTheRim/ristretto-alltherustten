@@ -937,6 +937,32 @@ impl CallIcMega {
         counts
     }
 
+    /// Returns the largest per-receiver hit count in a live contiguous `CallIcMega` table
+    /// without allocating or sorting. Used by the per-call tier-up hotness test.
+    ///
+    /// # Safety
+    /// `table_addr` must be zero or a live pointer returned by [`Self::table_addr`] whose owning
+    /// `Arc<CallIcMega>` is still alive (retained in `FastIcTable::owners`).
+    #[must_use]
+    pub unsafe fn hottest_hit_count(table_addr: usize) -> u32 {
+        if table_addr == 0 {
+            return 0;
+        }
+        let base = table_addr as *const CallIcMegaEntry;
+        // SAFETY: `entries[0]` is always the header with `tid = mask`.
+        let mask = unsafe { (*base).tid as usize };
+        let cap = mask.saturating_add(1);
+        let mut hottest = 0u32;
+        for i in 1..=cap {
+            // SAFETY: `entries` has length `cap + 1` (`0..=cap`).
+            let slot = unsafe { &*base.add(i) };
+            if slot.tid != 0 {
+                hottest = hottest.max(slot.hit_count.load(Ordering::Relaxed));
+            }
+        }
+        hottest
+    }
+
     /// Builds an immutable single-allocation open-addressed table (load factor <= 25%) from
     /// `(tid, fn_ptr)` pairs.
     ///
@@ -1135,6 +1161,21 @@ impl CallIc {
         entries.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         entries.truncate(max_k);
         (entries, total)
+    }
+
+    /// Returns whether this megamorphic site's hottest receiver has reached `threshold` hits.
+    /// Allocation-free equivalent of the old snapshot/sort/top-one check used during every
+    /// interpreter-to-JIT call.
+    #[inline]
+    #[must_use]
+    pub fn has_hot_megamorphic_profile_above(&self, threshold: u32) -> bool {
+        if self.state.load(Ordering::Acquire) != Self::MEGAMORPHIC {
+            return false;
+        }
+        let mega_addr = self.mega_ptr.load(Ordering::Acquire);
+        // SAFETY: `mega_addr` points to an immutable `Arc<CallIcMega>` retained in
+        // `FastIcTable::owners`; zero is handled by the helper.
+        unsafe { CallIcMega::hottest_hit_count(mega_addr) >= threshold }
     }
 
     fn reset_locked(&self) {
@@ -1847,15 +1888,9 @@ impl FastIcTable {
     /// its hottest receiver.
     #[must_use]
     pub fn has_hot_megamorphic_profile_above(&self, threshold: u32) -> bool {
-        for ic in &self.calls {
-            let (top, total) = ic.hot_megamorphic_targets(1);
-            if total >= u64::from(threshold)
-                && top.first().is_some_and(|&(_, hits)| hits >= threshold)
-            {
-                return true;
-            }
-        }
-        false
+        self.calls
+            .iter()
+            .any(|ic| ic.has_hot_megamorphic_profile_above(threshold))
     }
 
     /// Returns the pinned address of [`Self::mega_profile_ready`] for JIT profile triggers.
@@ -3025,5 +3060,29 @@ mod tests {
             assert_eq!(tc_ic.target_class_ptr.load(Ordering::Acquire), 0);
             assert!(!tc_ic.has_negative_tid(45));
         }
+    }
+
+    #[test]
+    fn megamorphic_hotness_check_uses_highest_per_receiver_count() {
+        let ic = CallIc::default();
+        assert!(!ic.has_hot_megamorphic_profile_above(1));
+
+        let mut hits = AHashMap::default();
+        hits.insert(7, 4);
+        hits.insert(9, 9);
+        let mega = CallIcMega::build_with_hits(&[(7, 0x1000), (9, 0x2000)], &hits);
+        let addr = mega.table_addr();
+
+        // SAFETY: `mega` remains alive for the whole test and the address came from it.
+        assert_eq!(unsafe { CallIcMega::hottest_hit_count(addr) }, 9);
+        ic.mega_ptr.store(addr, Ordering::Release);
+        ic.state.store(CallIc::MEGAMORPHIC, Ordering::Release);
+        assert!(ic.has_hot_megamorphic_profile_above(9));
+        assert!(!ic.has_hot_megamorphic_profile_above(10));
+        // A zero table pointer or non-megamorphic state must not report hotness.
+        ic.mega_ptr.store(0, Ordering::Release);
+        assert!(!ic.has_hot_megamorphic_profile_above(1));
+        ic.state.store(CallIc::DIRECT_FAST, Ordering::Release);
+        assert!(!ic.has_hot_megamorphic_profile_above(1));
     }
 }

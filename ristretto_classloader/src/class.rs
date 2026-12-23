@@ -1344,6 +1344,15 @@ impl Class {
         self.verification.get().is_some()
     }
 
+    /// Whether bytecode verification has already run and succeeded for this class.
+    ///
+    /// Unlike [`Self::is_verified`], a cached verification failure returns `false`, so callers
+    /// may use this as a fast success path without bypassing the VM's verification policy.
+    #[must_use]
+    pub fn is_verified_successfully(&self) -> bool {
+        matches!(self.verification.get(), Some(Ok(())))
+    }
+
     /// Whether the superclass, interfaces and field layout have been finalized.
     #[must_use]
     pub fn is_linked(&self) -> bool {

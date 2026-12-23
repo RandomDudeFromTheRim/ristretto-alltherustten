@@ -67,6 +67,39 @@ pub(super) extern "C" fn jit_fast_alloc_object_slow(
                 }
             }
 
+            // Reference subclasses and large instances cannot use the inline fast path, but
+            // their type/size/flag metadata is already resolved and retained above. Avoid
+            // re-entering class resolution and the async bridge on every subsequent allocation.
+            if state == AllocIc::ALWAYS_SLOW {
+                let _thin_lock_root = root_thin_lock(jit_ctx, vm_ctx.gc);
+                let type_id = ic.type_id.load(Ordering::Relaxed);
+                let size = ic.alloc_size.load(Ordering::Relaxed) as usize;
+                let extra = u64::from(ic.extra_flags.load(Ordering::Relaxed));
+                match vm_ctx.gc_ctx.jit_alloc_flat_slow(
+                    jit_ctx.tlab_cursor,
+                    jit_ctx.tlab_span_start,
+                    jit_ctx.local_alloc_objects,
+                    jit_ctx.shadow_frame_top.cast(),
+                    size,
+                    type_id,
+                    0,
+                    extra,
+                ) {
+                    Ok((href, cur, lim, mw)) => {
+                        jit_ctx.tlab_cursor = cur;
+                        jit_ctx.tlab_limit = lim;
+                        jit_ctx.tlab_span_start = cur;
+                        jit_ctx.alloc_mark_word = mw;
+                        jit_ctx.local_alloc_objects = 0;
+                        return href.0 as usize as i64;
+                    }
+                    Err(err) => {
+                        record_error(jit_ctx, vm_ctx, bci, err.into());
+                        return 0;
+                    }
+                }
+            }
+
             // First-time resolution & initialization (or `Reference` subclass / large instance).
             // SAFETY: `class_ptr` is an `Arc<CompiledClassOwner>` pointer retained by the compiled function's IC table.
             let owner = unsafe { arc_owner_from_ptr(class_ptr) };

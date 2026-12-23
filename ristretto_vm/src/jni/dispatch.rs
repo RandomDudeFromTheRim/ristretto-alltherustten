@@ -166,6 +166,19 @@ pub(crate) async fn invoke_jni_native_method(
     method: &Arc<Method>,
     parameters: &[Value],
 ) -> Result<Option<Value>> {
+    let boot_start = crate::boot_profile::timer();
+    let result = invoke_jni_native_method_inner(vm, thread, class, method, parameters).await;
+    crate::boot_profile::record_native_elapsed(boot_start);
+    result
+}
+
+async fn invoke_jni_native_method_inner(
+    vm: &Arc<VM>,
+    thread: &Arc<Thread>,
+    class: &Arc<Class>,
+    method: &Arc<Method>,
+    parameters: &[Value],
+) -> Result<Option<Value>> {
     let loader_id = Some(defining_loader_id(thread, class).await?);
     let Some(target_addr) = resolve_jni_symbol(vm, class, method, loader_id) else {
         return Err(UnsatisfiedLinkError(

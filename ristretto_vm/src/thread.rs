@@ -1611,6 +1611,13 @@ impl Thread {
         Ok(self.stack.read().frames())
     }
 
+    /// Non-blocking diagnostic variant of [`Self::frames`].  Returns `None` while an
+    /// interpreter frame is actively leased or a batch is running under the stack lock.
+    /// Diagnostic snapshots must never stall the runtime merely because a thread is busy.
+    pub(crate) fn try_frames(&self) -> Option<Vec<Arc<Frame>>> {
+        self.stack.try_read().map(|stack| stack.frames())
+    }
+
     /// Push a native privileged frame boundary (Java <= 11 `AccessController.doPrivileged` or
     /// VM-internal privileged operations) onto this thread's privileged stack.
     pub fn push_privileged_frame(

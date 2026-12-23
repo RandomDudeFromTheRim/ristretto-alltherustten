@@ -118,6 +118,7 @@ async fn launch(display_backend: Option<Arc<dyn ristretto_vm::DisplayBackend>>) 
     reason = "CLI launcher terminates with the JVM exit code"
 )]
 fn launch(display_backend: Option<Arc<dyn ristretto_vm::DisplayBackend>>) -> Result<()> {
+    ristretto_vm::boot_profile::start_window();
     // Match the 8 MiB native stack reserve configured for the main thread so Tokio worker threads
     // (which host spawned Java threads like Minecraft's Server/Worker threads) stay above
     // `FAST_JIT_RED_ZONE` (3.5 MiB) instead of triggering `stacker::maybe_grow` OS allocations.
@@ -125,7 +126,7 @@ fn launch(display_backend: Option<Arc<dyn ristretto_vm::DisplayBackend>>) -> Res
         .enable_all()
         .thread_stack_size(8 * 1024 * 1024)
         .build()?;
-    runtime.block_on(async move {
+    let result = runtime.block_on(async move {
         startup_trace!("[cli] entry point");
         let cli = Arguments::parse();
         startup_trace!("[cli] argument parse");
@@ -142,8 +143,27 @@ fn launch(display_backend: Option<Arc<dyn ristretto_vm::DisplayBackend>>) -> Res
             Err(_) => std::process::exit(1),
         }
         startup_trace!("[cli] main executed");
+        // Release the launcher's last VM handle inside the async block.  This makes the
+        // VM destructor run before runtime shutdown rather than depending on which runtime
+        // worker drops the root future.
+        drop(vm_holder);
         Ok(())
-    })
+    });
+    if env::var_os("RISTRETTO_SHUTDOWN_TRACE").is_some() {
+        eprintln!("[shutdown-trace] Tokio block_on returned");
+    }
+    // A daemon Java thread may have left an uncancellable blocking-pool operation (for
+    // example a native socket/stdin read) behind after its task was aborted.  Dropping a
+    // multi-thread Tokio runtime waits indefinitely for blocking-pool threads to finish;
+    // give ordinary shutdown work a short bounded grace period, then let the process exit
+    // and have the OS reclaim any leaked native calls.  This still waits for the runtime to
+    // cancel/drop normal tasks, unlike an immediate background shutdown.
+    #[cfg(not(target_family = "wasm"))]
+    runtime.shutdown_timeout(std::time::Duration::from_secs(2));
+    if env::var_os("RISTRETTO_SHUTDOWN_TRACE").is_some() {
+        eprintln!("[shutdown-trace] Tokio runtime shutdown complete");
+    }
+    result
 }
 
 fn launcher_class_path(value: &std::ffi::OsStr) -> ClassPath {
@@ -314,6 +334,30 @@ async fn common_main_with_display(
     startup_trace!("[cli] vm created");
 
     #[cfg(not(target_family = "wasm"))]
+    if ristretto_vm::boot_profile::enabled()
+        && let (Some(output), Some(marker)) = (
+            env::var_os("RISTRETTO_BOOT_PROFILE_FILE"),
+            env::var_os("RISTRETTO_BOOT_PROFILE_MARKER"),
+        )
+    {
+        let output = PathBuf::from(output);
+        let marker = PathBuf::from(marker);
+        let vm_weak = Arc::downgrade(&vm);
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(std::time::Duration::from_millis(25));
+            loop {
+                ticker.tick().await;
+                if marker.exists() {
+                    if let Some(vm_ref) = vm_weak.upgrade() {
+                        let _ = ristretto_vm::boot_profile::write_snapshot(&vm_ref, &output);
+                    }
+                    break;
+                }
+            }
+        });
+    }
+
+    #[cfg(not(target_family = "wasm"))]
     if let Ok(dump_path) = env::var("RISTRETTO_THREAD_DUMP_FILE")
         && !dump_path.is_empty()
     {
@@ -332,7 +376,15 @@ async fn common_main_with_display(
                 let Some(vm_ref) = vm_weak.upgrade() else {
                     break;
                 };
-                let dump = vm_ref.dump_threads_diagnostic().await;
+                let dump = match tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    vm_ref.dump_threads_diagnostic(),
+                )
+                .await
+                {
+                    Ok(dump) => dump,
+                    Err(_) => "=== THREAD DUMP TIMED OUT AFTER 5s ===\n".to_owned(),
+                };
                 if let Ok(mut f) = std::fs::OpenOptions::new()
                     .create(true)
                     .append(true)

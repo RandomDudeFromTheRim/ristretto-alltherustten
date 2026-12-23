@@ -720,6 +720,13 @@ impl Thread {
         vm: &Arc<VM>,
         class: &Arc<Class>,
     ) -> Result<()> {
+        // Most calls are for an already-verified class. Check the successful cached result
+        // before the (Remote-mode) policy walk through the class's loaders and superclasses.
+        // Failed verification results do not count as a success and still take the cached
+        // failure path below.
+        if class.is_verified_successfully() {
+            return Ok(());
+        }
         if !Self::should_verify_class(vm, class) {
             return Ok(());
         }

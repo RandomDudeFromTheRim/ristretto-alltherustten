@@ -1094,6 +1094,8 @@ pub(crate) async fn execute_fast(
             prev_shadow_frame_top,
         };
         let ctx_ptr: *mut FastJitContext = guard.jit_ctx;
+        let _boot_scope =
+            crate::boot_profile::enter(crate::boot_profile::BootBucket::JitExecution);
         with_fast_jit_stack(|| {
             // SAFETY: `ctx_ptr` is initialized, `parameters` keep all object args rooted across
             // the call, and `guard` flushes TLAB state back into `gc_ctx` on return.
@@ -1308,6 +1310,8 @@ pub(crate) async fn execute_fast_osr_outcome(
         };
         let ctx_ptr: *mut FastJitContext = guard.jit_ctx;
         let locals_ptr = raw_locals.as_ptr();
+        let _boot_scope =
+            crate::boot_profile::enter(crate::boot_profile::BootBucket::JitExecution);
         with_fast_jit_stack(|| {
             // SAFETY: `ctx_ptr` is initialized, `rooted_refs` keep all live object locals rooted
             // across entry, and `guard` flushes TLAB state back into `gc_ctx` on return.

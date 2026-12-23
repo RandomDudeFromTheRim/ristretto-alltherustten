@@ -61,6 +61,8 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
         ctx,
         "jit_fast_invoke_slow",
         std::panic::AssertUnwindSafe(|| {
+            let _boot_scope =
+                crate::boot_profile::enter(crate::boot_profile::BootBucket::InvokeSlow);
             // SAFETY: JIT passes the live `FastJitContext` pinned on the stack of `execute_fast`.
             let (jit_ctx, vm_ctx) = unsafe { ctx_and_vm(ctx) };
             // SAFETY: when non-null, `ic_ptr` points to a pinned `CallIc` owned by `ic_table`
@@ -421,6 +423,8 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                 jit_ctx,
                 vm_ctx,
                 async move {
+                    let boot_resolve =
+                        crate::boot_profile::enter(crate::boot_profile::BootBucket::InvokeResolve);
                     let cp_index = u16::try_from(cp_idx)?;
                     let resolved = resolve_method_ref_for_class_file(
                         &thread,
@@ -655,15 +659,21 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                     // native, `@CallerSensitive`, etc.). `FastStackSyncGuard` (acquired by
                     // `run_async_gc_safe`) has already mirrored the full active Fast-JIT / inlined
                     // frame chain onto `thread.stack`.
+                    drop(boot_resolve);
                     let call_site_type = resolved.call_site_type_value();
-                    let result = thread
-                        .execute_from_fast_jit(
+                    let result = {
+                        let _boot_dispatch = crate::boot_profile::enter(
+                            crate::boot_profile::BootBucket::InvokeDispatch,
+                        );
+                        thread
+                            .execute_from_fast_jit(
                             &target_class,
                             &target_method,
                             &parameters,
                             call_site_type.as_ref(),
                         )
-                        .await?;
+                            .await?
+                    };
                     if target_class.name().starts_with("jdk/incubator/vector/")
                         || target_class.name() == "jdk/internal/vm/vector/VectorSupport"
                     {
@@ -716,9 +726,19 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                         };
                         if let Some(site_mt_id) = site_mt_id {
                             let mh_id = mh_gc.identity().to_i64().cast_unsigned();
-                            if compiler.lookup_mh_plan(mh_id).is_none()
-                                && compiler.mark_mh_seen(mh_id)
-                            {
+                            let mh_plan_missing = compiler.lookup_mh_plan(mh_id).is_none();
+                            let mh_seen_ready =
+                                mh_plan_missing && compiler.mark_mh_seen(mh_id);
+                            if crate::perf_profile::is_enabled() && mh_plan_missing {
+                                crate::perf_profile::record_mh_plan_event(if mh_seen_ready {
+                                    "mh_plan_threshold_reached"
+                                } else {
+                                    "mh_plan_below_threshold"
+                                });
+                            }
+                            if mh_seen_ready {
+                                let plan_build_started = crate::perf_profile::is_enabled()
+                                    .then(std::time::Instant::now);
                                 let mh_type_id = mh_val
                                     .as_object_ref()
                                     .ok()
@@ -747,6 +767,11 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                                 } else {
                                     None
                                 };
+                                if let Some(started) = plan_build_started {
+                                    let ns = u64::try_from(started.elapsed().as_nanos())
+                                        .unwrap_or(u64::MAX);
+                                    crate::perf_profile::record_mh_plan_build_ns(ns);
+                                }
                                 let arg_kinds = param_types_for_mh
                                     .iter()
                                     .map(field_type_to_fast_kind)

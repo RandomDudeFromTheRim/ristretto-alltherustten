@@ -10,24 +10,24 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 /// Borrowed read-only VM subsystems needed during JIT inlining without holding an `Arc<VM>`.
-#[derive(Clone, Copy)]
-pub(super) struct InlineContext<'a> {
-    pub(super) compiler: Option<&'a Compiler>,
-    pub(super) gc: &'a GarbageCollector,
-    pub(super) method_registry: &'a MethodRegistry,
-    pub(super) reg_vm_cache: &'a crate::reg_vm::RegVmCache,
+#[derive(Clone)]
+pub(super) struct InlineContext {
+    pub(super) compiler: Option<Arc<Compiler>>,
+    pub(super) gc: Arc<GarbageCollector>,
+    pub(super) method_registry: Arc<MethodRegistry>,
+    pub(super) reg_vm_cache: Arc<crate::reg_vm::RegVmCache>,
     pub(super) verify_mode: ristretto_classfile::VerifyMode,
     pub(super) finalization_enabled: bool,
     pub(super) can_redefine_classes: bool,
 }
 
-impl<'a> InlineContext<'a> {
-    pub(super) fn from_vm(vm: &'a VM) -> Self {
+impl InlineContext {
+    pub(super) fn from_vm(vm: &VM) -> Self {
         Self {
-            compiler: vm.compiler(),
-            gc: vm.garbage_collector(),
-            method_registry: vm.method_registry(),
-            reg_vm_cache: vm.reg_vm_cache(),
+            compiler: vm.compiler_arc().cloned(),
+            gc: vm.garbage_collector().clone(),
+            method_registry: vm.method_registry_arc().clone(),
+            reg_vm_cache: vm.reg_vm_cache_arc().clone(),
             verify_mode: vm.configuration().verify_mode(),
             finalization_enabled: ristretto_types::VM::finalization_enabled(vm),
             can_redefine_classes: can_redefine_classes(vm),
@@ -41,8 +41,8 @@ struct SpeculativeTarget {
     method: Arc<Method>,
 }
 
-pub(super) struct VmInlineProvider<'a> {
-    pub(super) ctx: InlineContext<'a>,
+pub(super) struct VmInlineProvider {
+    pub(super) ctx: InlineContext,
     allow_inlining: bool,
     is_tier2: bool,
     is_mega_specialized: bool,
@@ -256,7 +256,7 @@ fn is_resolved_method_accessible_for_inline(
 }
 
 fn can_inline_target_method(
-    ctx: &InlineContext<'_>,
+    ctx: &InlineContext,
     caller_class: &Arc<Class>,
     declaring: &Arc<Class>,
     method: &Arc<Method>,
@@ -299,7 +299,7 @@ fn can_inline_target_method(
 }
 
 fn collect_observed_tids(
-    ctx: &InlineContext<'_>,
+    ctx: &InlineContext,
     cur_method: &Arc<Method>,
     old_fn: Option<&ristretto_jit::fast::FastFunction>,
     _is_root: bool,
@@ -308,6 +308,7 @@ fn collect_observed_tids(
     let method_key = cache_key(cur_method);
     if ctx
         .compiler
+        .as_deref()
         .is_some_and(|c| c.is_call_site_megamorphic(method_key, bci))
         || old_fn.is_some_and(|old| {
             old.ic_table()
@@ -322,7 +323,7 @@ fn collect_observed_tids(
             tids.push(tid);
         }
     };
-    if let Some(c) = ctx.compiler {
+    if let Some(c) = ctx.compiler.as_deref() {
         for tid in c.observed_call_receivers(method_key, bci) {
             push_unique(tid);
         }
@@ -344,7 +345,7 @@ fn collect_observed_tids(
 type ResolvedSpeculativeTargets = (Vec<(u32, Arc<Class>, Arc<Method>)>, usize);
 
 fn resolve_speculative_tids(
-    ctx: &InlineContext<'_>,
+    ctx: &InlineContext,
     cur_owner: &Arc<crate::fast_jit::CompiledClassOwner>,
     target_class: &Arc<Class>,
     resolved: &ristretto_classloader::ResolvedMethod,
@@ -354,7 +355,7 @@ fn resolve_speculative_tids(
     let mut resolved_targets = Vec::with_capacity(tids.len());
     let mut distinct_methods = ahash::AHashSet::default();
     for &tid in tids {
-        let Some(recv_cls) = cha::class_for_type_id(ctx.gc, tid) else {
+        let Some(recv_cls) = cha::class_for_type_id(&ctx.gc, tid) else {
             continue;
         };
         if !recv_cls.is_linked()
@@ -400,7 +401,7 @@ fn resolve_speculative_tids(
     reason = "handles CHA, grouped method-monomorphic/bimorphic, and Tier-3 partial-megamorphic resolution"
 )]
 fn preload_speculative_and_cha_targets(
-    ctx: &InlineContext<'_>,
+    ctx: &InlineContext,
     root_method_key: usize,
     root_compile_id: u64,
     cur_owner: &Arc<crate::fast_jit::CompiledClassOwner>,
@@ -437,7 +438,7 @@ fn preload_speculative_and_cha_targets(
     }
 
     // 1. Preload CHA single-implementation concrete target (virtual or interface).
-    if let Some(c) = ctx.compiler {
+    if let Some(c) = ctx.compiler.as_deref() {
         let cha_target = if is_interface {
             c.cha_single_interface_target(target_class, resolved, root_method_key, root_compile_id)
         } else {
@@ -466,6 +467,7 @@ fn preload_speculative_and_cha_targets(
     let cur_method_key = cache_key(cur_method);
     let site_is_mega = ctx
         .compiler
+        .as_deref()
         .is_some_and(|c| c.is_call_site_megamorphic(cur_method_key, bci_u32))
         || old_fn.is_some_and(|old| {
             old.ic_table()
@@ -594,13 +596,13 @@ fn preload_speculative_and_cha_targets(
     clippy::too_many_lines,
     reason = "inline provider preloads bounded bytecode call graphs with CHA, profile targets, and security/loader guards"
 )]
-pub(super) async fn preload_inline_provider<'a>(
-    vm: &'a VM,
+pub(super) async fn preload_inline_provider(
+    vm: &VM,
     thread: &Thread,
     root_owner: &Arc<crate::fast_jit::CompiledClassOwner>,
     root_method: &Arc<Method>,
     root_compile_id: u64,
-) -> VmInlineProvider<'a> {
+) -> VmInlineProvider {
     let root_is_jdk = is_jdk_class_name(root_owner.class.name());
     let wasm_app_spec = cfg!(target_family = "wasm") && !root_is_jdk;
     let preload_max_depth: usize = if wasm_app_spec { 5 } else { 3 };
@@ -787,9 +789,10 @@ pub(super) async fn preload_inline_provider<'a>(
         }
     }
 
+    let allow_inlining = !ctx.can_redefine_classes;
     VmInlineProvider {
         ctx,
-        allow_inlining: !ctx.can_redefine_classes,
+        allow_inlining,
         is_tier2: false,
         is_mega_specialized: false,
         mega_profile_threshold: Some(
@@ -822,15 +825,15 @@ pub(super) enum MegaReoptMode {
     clippy::too_many_lines,
     reason = "synchronous Tier-2 inline graph preloader over already-linked CHA and profile targets"
 )]
-pub(super) fn build_sync_inline_provider<'a>(
-    ctx: InlineContext<'a>,
-    compiler: &'a Compiler,
+pub(super) fn build_sync_inline_provider(
+    ctx: InlineContext,
+    compiler: &Compiler,
     root_owner: &Arc<crate::fast_jit::CompiledClassOwner>,
     root_method: &Arc<Method>,
     old_fn: Option<&ristretto_jit::fast::FastFunction>,
     root_compile_id: u64,
     mega_mode: MegaReoptMode,
-) -> VmInlineProvider<'a> {
+) -> VmInlineProvider {
     const PRELOAD_MAX_DEPTH: usize = 6;
     const PRELOAD_MAX_METHODS: usize = 192;
 
@@ -1014,9 +1017,10 @@ pub(super) fn build_sync_inline_provider<'a>(
     } else {
         Some(ristretto_jit::fast::CallIcMega::MEGA_PROFILE_PROMOTE_THRESHOLD)
     };
+    let allow_inlining = !ctx.can_redefine_classes;
     VmInlineProvider {
         ctx,
-        allow_inlining: !ctx.can_redefine_classes,
+        allow_inlining,
         is_tier2: true,
         is_mega_specialized: used_mega_profile,
         mega_profile_threshold,
@@ -1032,7 +1036,7 @@ pub(super) fn build_sync_inline_provider<'a>(
     }
 }
 
-impl ristretto_jit::fast::InlineProvider for VmInlineProvider<'_> {
+impl ristretto_jit::fast::InlineProvider for VmInlineProvider {
     #[expect(
         clippy::too_many_lines,
         reason = "JVMS method resolution, CHA devirtualization, access validation, and dispatch gating kept inline together"
@@ -1163,7 +1167,7 @@ impl ristretto_jit::fast::InlineProvider for VmInlineProvider<'_> {
                     .contains(ristretto_classfile::MethodAccessFlags::FINAL);
                 if class_is_final || method_is_final || resolved.method.is_private() {
                     (resolved, ristretto_jit::fast::InlineCalleeKind::Direct)
-                } else if let Some(cha_target) = self.ctx.compiler.and_then(|c| {
+                } else if let Some(cha_target) = self.ctx.compiler.as_deref().and_then(|c| {
                     c.cha_single_virtual_target(
                         referenced_class,
                         &resolved,
@@ -1183,7 +1187,7 @@ impl ristretto_jit::fast::InlineProvider for VmInlineProvider<'_> {
                 if resolved.method.is_static() {
                     return false;
                 }
-                let Some(cha_target) = self.ctx.compiler.and_then(|c| {
+                let Some(cha_target) = self.ctx.compiler.as_deref().and_then(|c| {
                     c.cha_single_interface_target(
                         referenced_class,
                         &resolved,
@@ -1377,6 +1381,7 @@ impl ristretto_jit::fast::InlineProvider for VmInlineProvider<'_> {
         }
         self.ctx
             .compiler
+            .as_deref()
             .and_then(|c| {
                 c.cha_single_virtual_target(
                     referenced_class,
@@ -1392,7 +1397,7 @@ impl ristretto_jit::fast::InlineProvider for VmInlineProvider<'_> {
         let Some(caller_owner) = self.by_ptr.get(&caller_class_ptr) else {
             return false;
         };
-        self.ctx.compiler.is_some_and(|compiler| {
+        self.ctx.compiler.as_deref().is_some_and(|compiler| {
             compiler.can_elide_object_init_with_flag(
                 self.ctx.finalization_enabled,
                 &caller_owner.class,
@@ -1570,7 +1575,7 @@ impl ristretto_jit::fast::InlineProvider for VmInlineProvider<'_> {
         if (layout.instance_size as usize) > ristretto_gc::arena::MAX_IMMIX_OBJECT_SIZE {
             return None;
         }
-        let type_id = target.gc_type_id(self.ctx.gc).ok()?;
+        let type_id = target.gc_type_id(&self.ctx.gc).ok()?;
         let is_initialized =
             matches!(target.is_initialized(), Ok(true)) || has_trivial_init_chain(target);
         let is_finalizable = !target
@@ -1604,7 +1609,7 @@ impl ristretto_jit::fast::InlineProvider for VmInlineProvider<'_> {
     }
 }
 
-impl VmInlineProvider<'_> {
+impl VmInlineProvider {
     /// Returns the `*const CompiledClassOwner` pointer identity corresponding to `declaring_class`
     /// so `FastCompiler`'s `emit.declaring_class_ptr == resolved.declaring_class_ptr` check
     /// compares matching pointer domains (`*const CompiledClassOwner` vs `*const CompiledClassOwner`).
@@ -1969,10 +1974,10 @@ mod tests {
             ],
         )?;
 
-        let gc = GarbageCollector::new();
-        let method_registry = MethodRegistry::new(&ristretto_classfile::JAVA_21)?;
-        let reg_vm_cache = crate::reg_vm::RegVmCache::default();
-        let compiler = Compiler::new(false, false);
+        let gc = Arc::new(GarbageCollector::new());
+        let method_registry = Arc::new(MethodRegistry::new(&ristretto_classfile::JAVA_21)?);
+        let reg_vm_cache = Arc::new(crate::reg_vm::RegVmCache::default());
+        let compiler = Compiler::new(false, false).map(Arc::new);
         if let Some(c) = &compiler {
             let mut cha = c
                 .cha
@@ -2015,10 +2020,10 @@ mod tests {
 
         let provider = VmInlineProvider {
             ctx: InlineContext {
-                compiler: compiler.as_ref(),
-                gc: &gc,
-                method_registry: &method_registry,
-                reg_vm_cache: &reg_vm_cache,
+                compiler: compiler.clone(),
+                gc: Arc::clone(&gc),
+                method_registry: Arc::clone(&method_registry),
+                reg_vm_cache: Arc::clone(&reg_vm_cache),
                 verify_mode: ristretto_classfile::VerifyMode::None,
                 finalization_enabled: false,
                 can_redefine_classes: false,
@@ -2277,10 +2282,10 @@ mod tests {
             .map_or(0, |o| Arc::as_ptr(o) as usize);
         let cha_provider = VmInlineProvider {
             ctx: InlineContext {
-                compiler: compiler.as_ref(),
-                gc: &gc,
-                method_registry: &method_registry,
-                reg_vm_cache: &reg_vm_cache,
+                compiler: compiler.clone(),
+                gc: Arc::clone(&gc),
+                method_registry: Arc::clone(&method_registry),
+                reg_vm_cache: Arc::clone(&reg_vm_cache),
                 verify_mode: ristretto_classfile::VerifyMode::None,
                 finalization_enabled: false,
                 can_redefine_classes: false,

@@ -1652,7 +1652,8 @@ pub(crate) fn execute_reg_batch<const ACCOUNT: bool>(
             RegOp::GetStatic { dst, cp } => {
                 let resolved_opt = cur_cached.field_refs.get(cp).and_then(|e| e.get());
                 if let Some(resolved) = resolved_opt
-                    && let Some(fv) = resolved.try_get_static_raw()
+                    && matches!(resolved.declaring_class.is_initialized(), Ok(true))
+                    && let Some(fv) = resolved.try_get_static_frame(true)
                 {
                     rset!(dst, fv);
                     pc += 1;
@@ -1669,6 +1670,15 @@ pub(crate) fn execute_reg_batch<const ACCOUNT: bool>(
                         resolved.check_write_from(&frame.class, Some(frame.method.name()))
                     {
                         exit_fault!(err);
+                    }
+                    // Raw static mirror cells are lock-free for every field kind already handled by
+                    // the fast helpers.  Keep the existing lock-based path for non-null references
+                    // (or any other case the primitive-only helper declines).
+                    if matches!(resolved.declaring_class.is_initialized(), Ok(true))
+                        && resolved.try_put_static_primitive(value)
+                    {
+                        pc += 1;
+                        continue;
                     }
                     match resolved.try_put_static_raw(gc, value) {
                         Ok(true) => pc += 1,

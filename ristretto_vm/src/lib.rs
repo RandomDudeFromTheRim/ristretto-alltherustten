@@ -75,6 +75,7 @@
 )]
 
 mod call_site_cache;
+pub mod boot_profile;
 pub mod cds;
 mod configuration;
 #[cfg(all(feature = "execution-measurement", target_has_atomic = "64"))]

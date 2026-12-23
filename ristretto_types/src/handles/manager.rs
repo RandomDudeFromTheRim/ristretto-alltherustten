@@ -284,6 +284,16 @@ where
         Some(guard)
     }
 
+    /// Non-blocking, read-only diagnostic snapshot of the stored handles.
+    ///
+    /// Unlike [`Self::try_read_sync`], this does not wait for active reservations to return and
+    /// may omit a handle temporarily leased by a pending operation. It is only for best-effort
+    /// diagnostics (thread dumps) that must never stall behind application work.
+    #[must_use]
+    pub fn try_read_diagnostic(&self) -> Option<RwLockReadGuard<'_, AHashMap<K, V>>> {
+        self.handles.try_read().ok()
+    }
+
     /// Attempts to acquire a write lock synchronously (non-blocking).
     /// Returns `None` if the lock or a handle reservation is currently held.
     #[must_use]

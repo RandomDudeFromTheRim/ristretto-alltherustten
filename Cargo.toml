@@ -304,5 +304,14 @@ lto = false
 opt-level = 2
 panic = "unwind"
 
+# Fast iteration profile for development measurements.  This mirrors the
+# release settings previously passed ad hoc via CARGO_PROFILE_RELEASE_*:
+# near-release codegen without fat-LTO link time.  Performance claims and PGO
+# must still use `release` / the existing PGO pipeline.
+[profile.fast-release]
+inherits = "release"
+codegen-units = 16
+lto = false
+
 [profile.dist]
 inherits = "release"

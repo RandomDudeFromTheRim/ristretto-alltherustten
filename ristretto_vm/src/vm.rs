@@ -681,19 +681,22 @@ impl VM {
         use std::fmt::Write as _;
 
         let mut out = String::new();
-        let threads: Vec<(u64, Arc<Thread>)> = {
-            let handles = self.thread_handles.read().await;
-            handles
-                .iter()
-                .map(|(id, h)| (*id, h.thread.clone()))
-                .collect()
+        let Some(handles) = self.thread_handles.try_read_diagnostic() else {
+            return "=== THREAD DUMP SKIPPED: thread-handle registry busy ===\n".to_owned();
         };
+        let threads: Vec<(u64, Arc<Thread>)> = handles
+            .iter()
+            .map(|(id, h)| (*id, h.thread.clone()))
+            .collect();
+        drop(handles);
         let _ = writeln!(out, "=== THREAD DUMP ({} live threads) ===", threads.len());
         for (id, thread) in threads {
-            let java_obj = thread.java_object().await;
-            let (name, status) = java_obj.as_object_ref().map_or_else(
-                |_| ("<unknown>".to_owned(), -1),
-                |obj| {
+            // The diagnostic path must stay non-blocking even when a Java thread is between
+            // leasing and restoring its mutable frame state: try-read both locks and annotate
+            // the snapshot instead of waiting forever for a possibly wedged thread.
+            let java_obj = thread.try_java_object_sync();
+            let (name, status) = match java_obj.as_ref().map(Value::as_object_ref) {
+                Some(Ok(obj)) => {
                     let name = obj
                         .value("name")
                         .and_then(|v| v.as_string())
@@ -714,22 +717,28 @@ impl VM {
                         })
                         .unwrap_or(-1);
                     (name, status)
-                },
-            );
+                }
+                _ => ("<thread object busy>".to_owned(), -1),
+            };
             let interrupted = thread.is_interrupted(false);
             let _ = writeln!(
                 out,
                 "Thread #{id} \"{name}\" status=0x{status:x} interrupted={interrupted}"
             );
-            if let Ok(frames) = thread.frames() {
-                for frame in frames.iter().rev().take(40) {
-                    let _ = writeln!(
-                        out,
-                        "    at {}.{} (bci={})",
-                        frame.class().name().replace('/', "."),
-                        frame.method().name(),
-                        frame.program_counter()
-                    );
+            match thread.try_frames() {
+                Some(frames) => {
+                    for frame in frames.iter().rev().take(40) {
+                        let _ = writeln!(
+                            out,
+                            "    at {}.{} (bci={})",
+                            frame.class().name().replace('/', "."),
+                            frame.method().name(),
+                            frame.program_counter()
+                        );
+                    }
+                }
+                None => {
+                    let _ = writeln!(out, "    <stack busy; frame snapshot skipped>");
                 }
             }
         }

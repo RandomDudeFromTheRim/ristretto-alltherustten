@@ -1185,6 +1185,8 @@ impl Thread {
         vm: &VM,
         base_depth: usize,
     ) -> Result<InterpreterExit> {
+        let _boot_scope =
+            crate::boot_profile::enter(crate::boot_profile::BootBucket::Interpreter);
         let debug = event_enabled!(Level::DEBUG);
         let debug_active = !self.debug_exempt && vm.is_debug_active();
         let in_continuation = self.has_mounted_continuation();

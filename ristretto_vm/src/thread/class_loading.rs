@@ -930,6 +930,12 @@ impl Thread {
     /// if the class initialization fails
     #[async_method]
     pub(crate) async fn initialize_class(&self, class: &Arc<Class>) -> Result<()> {
+        // Initialization is idempotent and frequently re-checked by callers that already hold
+        // an initialized class. Avoid re-running heap-owner registration, verification policy,
+        // and initialization-state locking in that overwhelmingly common case.
+        if class.is_initialized()? {
+            return Ok(());
+        }
         if !class.is_linked() {
             self.link_class(class.clone()).await?;
         }
