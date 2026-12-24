@@ -122,10 +122,14 @@ fn launch(display_backend: Option<Arc<dyn ristretto_vm::DisplayBackend>>) -> Res
     // Match the 8 MiB native stack reserve configured for the main thread so Tokio worker threads
     // (which host spawned Java threads like Minecraft's Server/Worker threads) stay above
     // `FAST_JIT_RED_ZONE` (3.5 MiB) instead of triggering `stacker::maybe_grow` OS allocations.
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .thread_stack_size(8 * 1024 * 1024)
-        .build()?;
+    let runtime = {
+        let _runtime_build_scope =
+            ristretto_vm::boot_profile::enter(ristretto_vm::boot_profile::BootBucket::TopRuntimeBuild);
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .thread_stack_size(8 * 1024 * 1024)
+            .build()?
+    };
     let result = runtime.block_on(async move {
         startup_trace!("[cli] entry point");
         let cli = Arguments::parse();
@@ -241,6 +245,8 @@ async fn common_main_with_display(
         return Ok(());
     }
 
+    let cli_config_scope =
+        ristretto_vm::boot_profile::enter(ristretto_vm::boot_profile::BootBucket::TopCliConfig);
     debug!("ristretto/{VERSION}/{OS}/{ARCH}");
     let mut configuration_builder = ConfigurationBuilder::new();
     if let Some(backend) = display_backend {
@@ -323,13 +329,19 @@ async fn common_main_with_display(
 
     let configuration = configuration_builder.build()?;
     startup_trace!("[cli] vm configuration");
+    drop(cli_config_scope);
 
+    let vm_new_scope =
+        ristretto_vm::boot_profile::enter(ristretto_vm::boot_profile::BootBucket::TopVmNew);
     let vm = match VM::new(configuration).await {
         Ok(vm) => vm,
         Err(error) => {
             return process_error(error);
         }
     };
+    drop(vm_new_scope);
+    let _post_vm_scope =
+        ristretto_vm::boot_profile::enter(ristretto_vm::boot_profile::BootBucket::TopPostVm);
     *vm_holder = Some(vm.clone());
     startup_trace!("[cli] vm created");
 
@@ -442,6 +454,8 @@ async fn execute_vm(
     parameters: &[String],
     source_arguments: &[String],
 ) -> Result<()> {
+    let main_invocation_scope =
+        ristretto_vm::boot_profile::enter(ristretto_vm::boot_profile::BootBucket::TopMainInvocation);
     #[cfg(not(target_family = "wasm"))]
     let mut shutdown_signal = ShutdownSignal::new();
 
@@ -467,6 +481,7 @@ async fn execute_vm(
     };
     #[cfg(target_family = "wasm")]
     let execution = execution_future.await;
+    drop(main_invocation_scope);
 
     let result = match execution {
         Ok(()) => Ok(()),
@@ -483,6 +498,9 @@ async fn execute_vm(
     // while SIGINT/SIGTERM triggers registered Java shutdown hooks.
     #[cfg(not(target_family = "wasm"))]
     {
+        let _wait_scope = ristretto_vm::boot_profile::enter(
+            ristretto_vm::boot_profile::BootBucket::TopWaitNonDaemon,
+        );
         tokio::select! {
             wait_result = vm.wait_for_non_daemon_threads() => {
                 if let Err(error) = wait_result {

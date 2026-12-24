@@ -45,9 +45,25 @@ pub enum BootBucket {
     InterpDispatchActive = 21,
     InterpDispatchStack = 22,
     InterpIntrinsic = 23,
+    TopRuntimeBuild = 24,
+    TopCliConfig = 25,
+    TopVmNew = 26,
+    TopPostVm = 27,
+    TopMainInvocation = 28,
+    VmBootstrapLoader = 29,
+    VmClassLoaderSetup = 30,
+    VmModuleSystemSetup = 31,
+    VmAllocationSetup = 32,
+    VmInitPrimordial = 33,
+    VmInitSystemClasses = 34,
+    VmInitPhase1 = 35,
+    VmInitPhase2 = 36,
+    VmInitPhase3AndModules = 37,
+    VmInitTail = 38,
+    TopWaitNonDaemon = 39,
 }
 
-const BUCKETS: usize = 24;
+const BUCKETS: usize = 40;
 const NAMES: [&str; BUCKETS] = [
     "jit_compile",
     "interpreter",
@@ -73,6 +89,22 @@ const NAMES: [&str; BUCKETS] = [
     "interp_dispatch_active",
     "interp_dispatch_stack",
     "interp_intrinsic",
+    "top_runtime_build",
+    "top_cli_config",
+    "top_vm_new",
+    "top_post_vm",
+    "top_main_invocation",
+    "vm_bootstrap_loader",
+    "vm_class_loader_setup",
+    "vm_module_system_setup",
+    "vm_allocation_setup",
+    "vm_init_primordial",
+    "vm_init_system_classes",
+    "vm_init_phase1",
+    "vm_init_phase2",
+    "vm_init_phase3_and_modules",
+    "vm_init_tail",
+    "top_wait_non_daemon",
 ];
 
 /// Sampled inclusive timers for the inner async-interpreter dispatch paths. They do not alter the
@@ -254,6 +286,11 @@ static ENABLED: OnceLock<bool> = OnceLock::new();
 static START: OnceLock<Instant> = OnceLock::new();
 static ALL_NS: [AtomicU64; BUCKETS] = [const { AtomicU64::new(0) }; BUCKETS];
 static MAIN_NS: [AtomicU64; BUCKETS] = [const { AtomicU64::new(0) }; BUCKETS];
+/// Bucket+1 currently active on the launcher thread, plus its scope-entry timestamp relative to
+/// `START`. Snapshots run on a helper thread and use these to include the open scope's elapsed
+/// time, which is otherwise committed only when the scope is dropped.
+static MAIN_ACTIVE_BUCKET: AtomicU64 = AtomicU64::new(0);
+static MAIN_ACTIVE_SINCE_NS: AtomicU64 = AtomicU64::new(0);
 static ENTERS: [AtomicU64; BUCKETS] = [const { AtomicU64::new(0) }; BUCKETS];
 static NATIVE_NS: AtomicU64 = AtomicU64::new(0);
 static NATIVE_MAIN_NS: AtomicU64 = AtomicU64::new(0);
@@ -452,6 +489,7 @@ impl Drop for BootScope {
             state.current = self.previous;
             state.current_tag = self.previous_tag;
             state.since = now;
+            publish_main_active(&state, now);
             if state.sampled.is_some() && state.sampled_pause_depth > 0 {
                 state.sampled_pause_depth -= 1;
                 if state.sampled_pause_depth == 0 {
@@ -459,6 +497,22 @@ impl Drop for BootScope {
                 }
             }
         });
+    }
+}
+
+#[inline]
+fn publish_main_active(state: &ThreadState, now: Instant) {
+    if !state.is_main {
+        return;
+    }
+    if let Some(current) = state.current {
+        let since_ns = START.get().map_or(0, |start| {
+            u64::try_from(now.saturating_duration_since(*start).as_nanos()).unwrap_or(u64::MAX)
+        });
+        MAIN_ACTIVE_SINCE_NS.store(since_ns, Ordering::Release);
+        MAIN_ACTIVE_BUCKET.store(current as u64 + 1, Ordering::Release);
+    } else {
+        MAIN_ACTIVE_BUCKET.store(0, Ordering::Release);
     }
 }
 
@@ -511,6 +565,7 @@ fn enter_tagged(bucket: BootBucket, timed_intrinsic: Option<(u8, usize)>) -> Opt
         state.current = Some(index);
         state.current_tag = timed_intrinsic;
         state.since = now;
+        publish_main_active(&state, now);
         if let Some(sampled) = state.sampled {
             if state.sampled_pause_depth == 0 {
                 let elapsed = u64::try_from(
@@ -731,6 +786,18 @@ pub fn write_snapshot(vm: &VM, path: &Path) -> std::io::Result<()> {
         return Ok(());
     }
     let window_ns = elapsed_ns();
+    let (active_main_bucket, active_main_since_ns) = loop {
+        let bucket = MAIN_ACTIVE_BUCKET.load(Ordering::Acquire);
+        let since_ns = MAIN_ACTIVE_SINCE_NS.load(Ordering::Acquire);
+        if bucket == MAIN_ACTIVE_BUCKET.load(Ordering::Acquire) {
+            break (bucket, since_ns);
+        }
+    };
+    let active_main_pending_ns = if active_main_bucket != 0 {
+        window_ns.saturating_sub(active_main_since_ns)
+    } else {
+        0
+    };
     let mut out = String::new();
     let _ = writeln!(out, "=== RISTRETTO BOOT PROFILE ===");
     let _ = writeln!(out, "wall_window_to_marker_ms={:.3}", window_ns as f64 / 1.0e6);
@@ -738,8 +805,13 @@ pub fn write_snapshot(vm: &VM, path: &Path) -> std::io::Result<()> {
     let mut all_total = 0u64;
     let mut main_total = 0u64;
     for bucket in 0..BUCKETS {
-        let all = ALL_NS[bucket].load(Ordering::Relaxed);
-        let main = MAIN_NS[bucket].load(Ordering::Relaxed);
+        let pending = if active_main_bucket == bucket as u64 + 1 {
+            active_main_pending_ns
+        } else {
+            0
+        };
+        let all = ALL_NS[bucket].load(Ordering::Relaxed).saturating_add(pending);
+        let main = MAIN_NS[bucket].load(Ordering::Relaxed).saturating_add(pending);
         all_total = all_total.saturating_add(all);
         main_total = main_total.saturating_add(main);
         let _ = writeln!(
@@ -757,6 +829,20 @@ pub fn write_snapshot(vm: &VM, path: &Path) -> std::io::Result<()> {
         "scope_total",
         all_total as f64 / 1.0e6,
         main_total as f64 / 1.0e6
+    );
+    let _ = writeln!(
+        out,
+        "  main_active_pending_at_snapshot_ms={:.3} bucket={}",
+        active_main_pending_ns as f64 / 1.0e6,
+        if active_main_bucket == 0 {
+            "none".to_owned()
+        } else {
+            NAMES
+                .get((active_main_bucket - 1) as usize)
+                .copied()
+                .unwrap_or("?")
+                .to_owned()
+        }
     );
     let _ = writeln!(
         out,

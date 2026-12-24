@@ -47,6 +47,9 @@ impl VM {
         let result = local_scheduler
             // Keep the bootstrap state off callers' future stacks on every target.
             .run(Box::pin(async move {
+                let bootstrap_loader_scope = crate::boot_profile::enter(
+                    crate::boot_profile::BootBucket::VmBootstrapLoader,
+                );
                 let mut cds_resolved = Self::try_preload_cds_before_bootstrap(&configuration)?;
                 let (java_home, java_version, bootstrap_class_loader) =
                     Self::create_bootstrap_loader(&configuration).await?;
@@ -55,6 +58,7 @@ impl VM {
                     cds_resolved =
                         Self::try_preload_cds_for_home(&configuration, &java_home, &java_version)?;
                 }
+                drop(bootstrap_loader_scope);
 
                 debug!(
                     "Java home: {java_home}; version: {java_version}",
@@ -68,8 +72,12 @@ impl VM {
                 )?;
                 debug!("Class file version {java_class_file_version}");
 
-                let (class_loader, main_class) =
-                    Self::create_class_loader(&mut configuration, &bootstrap_class_loader).await?;
+                let (class_loader, main_class) = {
+                    let _scope = crate::boot_profile::enter(
+                        crate::boot_profile::BootBucket::VmClassLoaderSetup,
+                    );
+                    Self::create_class_loader(&mut configuration, &bootstrap_class_loader).await?
+                };
                 startup_trace!("[vm] system class loader");
 
                 let method_registry = Arc::new(MethodRegistry::new(&java_class_file_version)?);
@@ -84,13 +92,18 @@ impl VM {
                 );
                 startup_trace!("[vm] jit compiler");
 
-                let module_system = ModuleSystem::new_with_cds(
-                    &configuration,
-                    &java_home,
-                    java_major_version,
-                    cds_resolved,
-                )
-                .await?;
+                let module_system = {
+                    let _scope = crate::boot_profile::enter(
+                        crate::boot_profile::BootBucket::VmModuleSystemSetup,
+                    );
+                    ModuleSystem::new_with_cds(
+                        &configuration,
+                        &java_home,
+                        java_major_version,
+                        cds_resolved,
+                    )
+                    .await?
+                };
                 startup_trace!("[vm] module system");
 
                 let module_config = module_system.resolved_configuration_arc();
@@ -102,6 +115,9 @@ impl VM {
                 }
                 startup_trace!("[vm] class loader module config");
 
+                let allocation_setup_scope = crate::boot_profile::enter(
+                    crate::boot_profile::BootBucket::VmAllocationSetup,
+                );
                 let garbage_collector =
                     configuration
                         .garbage_collector()
@@ -228,6 +244,7 @@ impl VM {
                     jni: crate::jni::JniRuntime::new(vm.clone(), java_major_version, check_jni),
                     module_system,
                 });
+                drop(allocation_setup_scope);
                 startup_trace!("[vm] vm allocation");
                 vm.register_class_unloading_hook();
 
@@ -620,12 +637,17 @@ impl VM {
         }
         let bootstrap_jit_guard = BootstrapJitGuard(self.compiler.as_deref());
 
+        let primordial_scope =
+            crate::boot_profile::enter(crate::boot_profile::BootBucket::VmInitPrimordial);
         self.garbage_collector.start();
         startup_trace!("[vm] garbage collector started");
 
         self.initialize_primordial_thread().await?;
         startup_trace!("[vm] primordial thread");
+        drop(primordial_scope);
 
+        let system_classes_scope =
+            crate::boot_profile::enter(crate::boot_profile::BootBucket::VmInitSystemClasses);
         let _ = self.class("java.lang.ref.Reference").await?;
 
         let _ = self.class("java.lang.reflect.AccessibleObject").await?;
@@ -635,6 +657,7 @@ impl VM {
             let _ = self.class("java.lang.invoke.MethodHandleNatives").await?;
             startup_trace!("[vm] method handle natives initialized");
         }
+        drop(system_classes_scope);
 
         if self.java_class_file_version <= JAVA_8 {
             self.invoke(
@@ -656,10 +679,15 @@ impl VM {
             .await?;
             startup_trace!("[vm] init system class loader");
         } else {
+            let phase1_scope =
+                crate::boot_profile::enter(crate::boot_profile::BootBucket::VmInitPhase1);
             self.invoke("java.lang.System", "initPhase1()V", &[] as &[Value])
                 .await?;
+            drop(phase1_scope);
             startup_trace!("[vm] init phase 1");
 
+            let phase2_scope =
+                crate::boot_profile::enter(crate::boot_profile::BootBucket::VmInitPhase2);
             let phase2_result = self
                 .invoke(
                     "java.lang.System",
@@ -667,6 +695,7 @@ impl VM {
                     &[Value::Int(1), Value::Int(1)],
                 )
                 .await?;
+            drop(phase2_scope);
             let Some(Value::Int(result)) = phase2_result else {
                 return Err(InternalError(format!(
                     "System::initPhase2() call failed: {phase2_result:?}"
@@ -679,6 +708,9 @@ impl VM {
             }
             startup_trace!("[vm] init phase 2");
 
+            let phase3_scope = crate::boot_profile::enter(
+                crate::boot_profile::BootBucket::VmInitPhase3AndModules,
+            );
             self.invoke("java.lang.System", "initPhase3()V", &[] as &[Value])
                 .await?;
             startup_trace!("[vm] init phase 3");
@@ -692,8 +724,11 @@ impl VM {
                 self.register_boot_layer_with_loaders().await;
                 startup_trace!("[vm] boot layer registered with loaders");
             }
+            drop(phase3_scope);
         }
 
+        let tail_scope =
+            crate::boot_profile::enter(crate::boot_profile::BootBucket::VmInitTail);
         let emergency = self
             .object(
                 "java.lang.OutOfMemoryError",
@@ -706,6 +741,7 @@ impl VM {
 
         self.initialize_java_agents().await?;
         self.initialize_jvmti_and_jdwp().await?;
+        drop(tail_scope);
 
         Ok(())
     }
