@@ -597,9 +597,29 @@ fn ldc(stack: &mut TypeStack, constant_pool: &ConstantPool<'_>, index: u16) -> R
     match constant {
         Constant::Integer(_) => stack.push_int(),
         Constant::Float(_) => stack.push_float(),
-        Constant::String(_) | Constant::Class(_) => stack.push_object(),
+        Constant::String(_)
+        | Constant::Class(_)
+        | Constant::MethodType(_)
+        | Constant::MethodHandle { .. } => stack.push_object(),
+        Constant::Dynamic {
+            name_and_type_index,
+            ..
+        } => {
+            let (_, descriptor_index) =
+                constant_pool.try_get_name_and_type(*name_and_type_index)?;
+            let descriptor = constant_pool.try_get_utf8(*descriptor_index)?;
+            match FieldType::parse(&descriptor.to_str_lossy())? {
+                FieldType::Object(_) | FieldType::Array(_) => stack.push_object(),
+                _ => Err(InvalidConstant {
+                    expected: "integer|float|string|class|method_type|method_handle|reference_dynamic"
+                        .to_string(),
+                    actual: format!("{constant:?}"),
+                }),
+            }
+        }
         constant => Err(InvalidConstant {
-            expected: "integer|float|string|class".to_string(),
+            expected: "integer|float|string|class|method_type|method_handle|reference_dynamic"
+                .to_string(),
             actual: format!("{constant:?}"),
         }),
     }

@@ -2665,6 +2665,8 @@ pub mod symbols {
     pub const UNSAFE_CAS_REF_FAST: &str = "jit_fast_unsafe_cas_ref";
     pub const REF_GET0_FAST: &str = "jit_fast_ref_get0";
     pub const REF_REFERS_TO0_FAST: &str = "jit_fast_ref_refers_to0";
+    pub const SYSTEM_NANO_TIME_FAST: &str = "jit_fast_nano_time";
+    pub const SYSTEM_CURRENT_TIME_MILLIS_FAST: &str = "jit_fast_current_time_millis";
     pub const DEOPT_TRAP: &str = "jit_fast_deopt_trap";
     pub const FREM: &str = "__ristretto_frem";
     pub const DREM: &str = "__ristretto_drem";

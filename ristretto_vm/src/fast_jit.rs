@@ -572,6 +572,14 @@ pub(crate) fn fast_helper_symbols() -> Vec<(&'static str, *const u8)> {
             symbols::REF_REFERS_TO0_FAST,
             jit_fast_ref_refers_to0 as *const u8,
         ),
+        (
+            symbols::SYSTEM_NANO_TIME_FAST,
+            jit_fast_nano_time as *const u8,
+        ),
+        (
+            symbols::SYSTEM_CURRENT_TIME_MILLIS_FAST,
+            jit_fast_current_time_millis as *const u8,
+        ),
         (symbols::DEOPT_TRAP, deopt::jit_fast_deopt_trap as *const u8),
     ]
 }
@@ -3108,6 +3116,21 @@ extern "C" fn jit_fast_ref_refers_to0(
         crate::perf_profile::record_ffi_helper("jit_fast_ref_refers_to0", ns);
     }
     out
+}
+
+/// Pure leaf fast-path helper for `java/lang/System.nanoTime()J`.
+extern "C" fn jit_fast_nano_time() -> i64 {
+    ristretto_gc::clock::monotonic_time_ns()
+        .unwrap_or(0)
+        .cast_signed()
+}
+
+/// Pure leaf fast-path helper for `java/lang/System.currentTimeMillis()J`.
+extern "C" fn jit_fast_current_time_millis() -> i64 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
 }
 
 extern "C" fn jit_fast_safepoint_poll(ctx: *mut FastJitContext) {

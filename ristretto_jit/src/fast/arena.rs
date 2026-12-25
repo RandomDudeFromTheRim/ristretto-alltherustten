@@ -244,6 +244,8 @@ pub(crate) struct HelperDecls {
     unsafe_cas_ref_fast: HelperDecl,
     ref_get0_fast: HelperDecl,
     ref_refers_to0_fast: HelperDecl,
+    system_nano_time_fast: HelperDecl,
+    system_current_time_millis_fast: HelperDecl,
     deopt_trap: HelperDecl,
     frem: HelperDecl,
     drem: HelperDecl,
@@ -519,6 +521,9 @@ impl HelperDecls {
             &[ptr, types::I32, types::I64, types::I64],
             &[types::I32],
         )?;
+        let system_nano_time_fast = decl(symbols::SYSTEM_NANO_TIME_FAST, &[], &[types::I64])?;
+        let system_current_time_millis_fast =
+            decl(symbols::SYSTEM_CURRENT_TIME_MILLIS_FAST, &[], &[types::I64])?;
         let deopt_trap = decl(
             symbols::DEOPT_TRAP,
             &[ptr, types::I32, ptr, ptr, types::I32],
@@ -575,6 +580,8 @@ impl HelperDecls {
             unsafe_cas_ref_fast,
             ref_get0_fast,
             ref_refers_to0_fast,
+            system_nano_time_fast,
+            system_current_time_millis_fast,
             deopt_trap,
             frem,
             drem,
@@ -657,6 +664,8 @@ impl HelperDecls {
             unsafe_cas_ref_fast: self.unsafe_cas_ref_fast.import_into(func),
             ref_get0_fast: self.ref_get0_fast.import_into(func),
             ref_refers_to0_fast: self.ref_refers_to0_fast.import_into(func),
+            system_nano_time_fast: self.system_nano_time_fast.import_into(func),
+            system_current_time_millis_fast: self.system_current_time_millis_fast.import_into(func),
             deopt_trap: self.deopt_trap.import_into(func),
             frem: self.frem.import_into(func),
             drem: self.drem.import_into(func),

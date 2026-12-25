@@ -2262,13 +2262,19 @@ pub(crate) fn execute_reg_batch<const ACCOUNT: bool>(
                 if matches!(
                     boundary_kind,
                     crate::boot_profile::ColdCallBoundaryKind::CompiledFast
-                ) && !in_continuation
+                ) && stack.reg_window.frames.len() == 1
+                    && !in_continuation
                     && !thread.has_mounted_continuation()
                     && !vm.is_debug_active()
                     && crate::fast_jit::can_try_execute_fast_sync(vm)
                     && let Some(compiler) = vm.compiler()
                     && let Some(function) = compiler.lookup_fast_compiled(&target_method)
                 {
+                    if let Some(root_entry) = stack.entries.last() {
+                        root_entry
+                            .frame
+                            .set_instruction_index(cur_prog.jvm_idx_at(pc));
+                    }
                     let mut arguments = Vec::with_capacity(arg_len);
                     for &arg_reg in arg_regs {
                         arguments.push(rget!(arg_reg).into_value(Some(gc), None));

@@ -103,10 +103,11 @@ pub(super) async fn notify<V: VM + ?Sized>(vm: &V, written_descriptor: i64) -> R
             continue;
         };
         let raw_socket = usize::try_from(socket.socket_type.raw_socket()).unwrap_or(usize::MAX);
-        drop(socket);
         let mut available = 0u32;
-        // SAFETY: `raw_socket` is a managed Winsock socket and `available` is a valid output.
+        // SAFETY: `socket` guard stays alive across `ioctlsocket` so `raw_socket` cannot be
+        // closed or reused concurrently, and `available` is a valid stack output.
         let result = unsafe { ioctlsocket(raw_socket, FIONREAD, &raw mut available) };
+        drop(socket);
         if result != SOCKET_ERROR && available != 0 {
             readable_handles.push((handle, descriptor));
         }
@@ -169,6 +170,16 @@ fn exceptional_events(socket: &PollSocket) -> i32 {
     }
 }
 
+const BLOCKING_SELECT_SLICE: Duration = Duration::from_millis(50);
+
+#[inline]
+fn fd_set_contains(set: &FD_SET, socket: SOCKET) -> bool {
+    let count = usize::try_from(set.fd_count)
+        .unwrap_or(0)
+        .min(set.fd_array.len());
+    set.fd_array[..count].contains(&socket)
+}
+
 #[expect(unsafe_code)]
 #[expect(clippy::too_many_lines)]
 fn poll_sockets(
@@ -182,10 +193,118 @@ fn poll_sockets(
             .checked_add(Duration::from_millis(timeout.cast_unsigned().into()))
             .unwrap_or_else(Instant::now)
     });
+    let all_inet_single_select = !sockets.is_empty()
+        && sockets.len() <= FD_SET::default().fd_array.len()
+        && sockets.iter().all(|s| !s.is_unix);
 
     loop {
         if let Some(descriptor) = pollers.take_notification(poller_handle)? {
             return Ok(vec![(descriptor, EPOLL_IN)]);
+        }
+
+        if all_inet_single_select {
+            let mut read_set = FD_SET::default();
+            let mut write_set = FD_SET::default();
+            let mut except_set = FD_SET::default();
+            for socket in sockets {
+                if socket.events & EPOLL_IN != 0 {
+                    let idx = usize::try_from(read_set.fd_count).unwrap_or(usize::MAX);
+                    if let Some(slot) = read_set.fd_array.get_mut(idx) {
+                        *slot = socket.raw_socket;
+                        read_set.fd_count += 1;
+                    }
+                }
+                if socket.events & EPOLL_OUT != 0 {
+                    let idx = usize::try_from(write_set.fd_count).unwrap_or(usize::MAX);
+                    if let Some(slot) = write_set.fd_array.get_mut(idx) {
+                        *slot = socket.raw_socket;
+                        write_set.fd_count += 1;
+                    }
+                }
+                if socket.events & (EPOLL_PRI | EPOLL_OUT) != 0 {
+                    let idx = usize::try_from(except_set.fd_count).unwrap_or(usize::MAX);
+                    if let Some(slot) = except_set.fd_array.get_mut(idx) {
+                        *slot = socket.raw_socket;
+                        except_set.fd_count += 1;
+                    }
+                }
+            }
+            if read_set.fd_count != 0 || write_set.fd_count != 0 || except_set.fd_count != 0 {
+                let slice = if timeout == 0 {
+                    Duration::ZERO
+                } else {
+                    deadline.map_or(BLOCKING_SELECT_SLICE, |d| {
+                        d.saturating_duration_since(Instant::now())
+                            .min(BLOCKING_SELECT_SLICE)
+                    })
+                };
+                let timeout_value = TIMEVAL {
+                    tv_sec: i32::try_from(slice.as_secs()).unwrap_or(i32::MAX),
+                    tv_usec: i32::try_from(slice.subsec_micros()).unwrap_or(0),
+                };
+                let read_ptr = if read_set.fd_count != 0 {
+                    std::ptr::from_mut(&mut read_set)
+                } else {
+                    std::ptr::null_mut()
+                };
+                let write_ptr = if write_set.fd_count != 0 {
+                    std::ptr::from_mut(&mut write_set)
+                } else {
+                    std::ptr::null_mut()
+                };
+                let except_ptr = if except_set.fd_count != 0 {
+                    std::ptr::from_mut(&mut except_set)
+                } else {
+                    std::ptr::null_mut()
+                };
+                // SAFETY: all sockets belong to the INET provider, `fd_count` is bounded by
+                // `fd_array.len()`, and `timeout_value` is a valid `TIMEVAL`.
+                let result = unsafe {
+                    select(
+                        0,
+                        read_ptr,
+                        write_ptr,
+                        except_ptr,
+                        std::ptr::from_ref(&timeout_value),
+                    )
+                };
+                if result == SOCKET_ERROR {
+                    // SAFETY: `WSAGetLastError` reads the calling thread's last Winsock error code.
+                    let error = unsafe { WSAGetLastError() };
+                    return Err(std::io::Error::from_raw_os_error(error));
+                }
+                if result > 0 {
+                    let mut ready = Vec::new();
+                    for socket in sockets {
+                        let mut returned = 0;
+                        if socket.events & EPOLL_IN != 0
+                            && fd_set_contains(&read_set, socket.raw_socket)
+                        {
+                            returned |= EPOLL_IN;
+                        }
+                        if socket.events & EPOLL_OUT != 0
+                            && fd_set_contains(&write_set, socket.raw_socket)
+                        {
+                            returned |= EPOLL_OUT;
+                        }
+                        if socket.events & (EPOLL_PRI | EPOLL_OUT) != 0
+                            && fd_set_contains(&except_set, socket.raw_socket)
+                        {
+                            returned |= exceptional_events(socket);
+                        }
+                        if returned != 0 {
+                            ready.push((socket.descriptor, returned));
+                        }
+                    }
+                    if !ready.is_empty() {
+                        return Ok(ready);
+                    }
+                }
+                if timeout == 0 || deadline.is_some_and(|d| Instant::now() >= d) {
+                    return Ok(Vec::new());
+                }
+                continue;
+            }
         }
 
         let mut ready = Vec::new();

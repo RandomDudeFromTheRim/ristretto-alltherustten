@@ -495,6 +495,8 @@ pub(crate) struct FastHelpers {
     pub(crate) unsafe_cas_ref_fast: FuncRef,
     pub(crate) ref_get0_fast: FuncRef,
     pub(crate) ref_refers_to0_fast: FuncRef,
+    pub(crate) system_nano_time_fast: FuncRef,
+    pub(crate) system_current_time_millis_fast: FuncRef,
     pub(crate) deopt_trap: FuncRef,
     pub(crate) frem: FuncRef,
     pub(crate) drem: FuncRef,
@@ -547,6 +549,8 @@ enum KnownIntrinsic {
     FloatIntBitsToFloat,
     ThreadCurrentThread,
     SystemIdentityHashCode,
+    SystemNanoTime,
+    SystemCurrentTimeMillis,
     ObjectHashCodeSpecial,
     SystemArraycopy,
     ClassIsInstance,
@@ -739,6 +743,12 @@ fn classify_intrinsic(
             b"identityHashCode",
             b"(Ljava/lang/Object;)I",
         ) => Some(KnownIntrinsic::SystemIdentityHashCode),
+        (CallTarget::Static(_), b"java/lang/System", b"nanoTime", b"()J") => {
+            Some(KnownIntrinsic::SystemNanoTime)
+        }
+        (CallTarget::Static(_), b"java/lang/System", b"currentTimeMillis", b"()J") => {
+            Some(KnownIntrinsic::SystemCurrentTimeMillis)
+        }
         (CallTarget::Special(_), b"java/lang/Object", b"hashCode", b"()I") => {
             Some(KnownIntrinsic::ObjectHashCodeSpecial)
         }

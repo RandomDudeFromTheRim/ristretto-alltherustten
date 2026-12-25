@@ -1487,9 +1487,26 @@ impl Thread {
                         fallback_call,
                     } => {
                         // A compiled FastFunction may take a slow path that needs the JavaStack
-                        // lock. Release it for the call, then resume the saved register window.
-                        // Park the window inside thread.stack so its root slots are still scanned
-                        // while the nested execution uses the active (empty) register window.
+                        // lock or inspects the active Java call stack (`FastStackSyncGuard`,
+                        // `@CallerSensitive`, `StackWalker`, exceptions, thread dumps). Push its
+                        // JIT frame onto `thread.stack` and park the caller's register window so
+                        // both the callee frame and the caller's exact invoke BCI are visible.
+                        let callee_slots = Frame::stack_slots_for(&fallback_call.method)?;
+                        stack.check_capacity(
+                            callee_slots,
+                            &fallback_call.class,
+                            &fallback_call.method,
+                        )?;
+                        let jit_frame = stack.take_frame(
+                            &self.thread,
+                            &fallback_call.class,
+                            &fallback_call.method,
+                        );
+                        stack.push_jit(
+                            jit_frame,
+                            fallback_call.has_return_type,
+                            MonitorGuard::default(),
+                        )?;
                         let active_window = std::mem::take(&mut stack.reg_window);
                         stack.reg_window.parked = Some(Box::new(active_window));
                         drop(stack);
@@ -1505,6 +1522,9 @@ impl Thread {
                             &thread_arc,
                         );
                         stack = self.stack.write();
+                        if let Some(entry) = stack.pop() {
+                            stack.recycle(entry.frame, entry.state);
+                        }
                         let Some(saved_window) = stack.reg_window.parked.take() else {
                             return Err(InternalError(
                                 "Parked Register VM window unexpectedly missing".to_owned(),

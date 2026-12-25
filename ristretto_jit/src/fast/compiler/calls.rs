@@ -1067,6 +1067,18 @@ pub(super) fn emit_invoke(
                 let r = builder.inst_results(call)[0];
                 return stack.push_double(builder, r);
             }
+            KnownIntrinsic::SystemNanoTime => {
+                let call = builder.ins().call(emit.helpers.system_nano_time_fast, &[]);
+                let r = builder.inst_results(call)[0];
+                return stack.push_long(builder, r);
+            }
+            KnownIntrinsic::SystemCurrentTimeMillis => {
+                let call = builder
+                    .ins()
+                    .call(emit.helpers.system_current_time_millis_fast, &[]);
+                let r = builder.inst_results(call)[0];
+                return stack.push_long(builder, r);
+            }
             KnownIntrinsic::MathFmaDouble => {
                 let c = stack.pop_double(builder)?;
                 let b = stack.pop_double(builder)?;
