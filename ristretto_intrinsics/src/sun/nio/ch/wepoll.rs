@@ -49,18 +49,6 @@ struct Pollers {
 }
 
 impl Pollers {
-    fn notify_all(&self) -> std::result::Result<(), String> {
-        for poller in self
-            .pollers
-            .lock()
-            .map_err(|error| error.to_string())?
-            .values_mut()
-        {
-            poller.notified = true;
-        }
-        Ok(())
-    }
-
     fn take_notification(&self, handle: i64) -> std::io::Result<Option<i64>> {
         let mut pollers = self
             .pollers
@@ -85,8 +73,56 @@ fn pollers<V: VM + ?Sized>(vm: &V) -> Result<Arc<Pollers>> {
     })
 }
 
-pub(super) fn notify<V: VM + ?Sized>(vm: &V) -> Result<()> {
-    pollers(vm)?.notify_all().map_err(InternalError)
+/// Wakes only the selector(s) whose registered wakeup-pipe source became readable.
+///
+/// `IOUtil.write1` is called with the pipe's sink descriptor; the selector registers the source
+/// end as its first descriptor. The two descriptor numbers are not adjacent in general, so we
+/// identify the destination by probing each registered wakeup source. A selector whose pipe has
+/// no data must not consume a phantom notification and return zero ready keys before its timeout.
+#[expect(unsafe_code)]
+pub(super) async fn notify<V: VM + ?Sized>(vm: &V, written_descriptor: i64) -> Result<()> {
+    if written_descriptor < 0 {
+        return Ok(());
+    }
+    let pollers = pollers(vm)?;
+    let candidates: Vec<(i64, i64)> = pollers
+        .pollers
+        .lock()
+        .map_err(|error| InternalError(error.to_string()))?
+        .iter()
+        .filter_map(|(&handle, poller)| {
+            poller.wakeup_descriptor.map(|descriptor| (handle, descriptor))
+        })
+        .collect();
+    let mut readable_handles = Vec::new();
+    for (handle, descriptor) in candidates {
+        let Ok(fd) = i32::try_from(descriptor) else {
+            continue;
+        };
+        let Some(socket) = vm.socket_handles().get(&fd).await else {
+            continue;
+        };
+        let raw_socket = usize::try_from(socket.socket_type.raw_socket()).unwrap_or(usize::MAX);
+        drop(socket);
+        let mut available = 0u32;
+        // SAFETY: `raw_socket` is a managed Winsock socket and `available` is a valid output.
+        let result = unsafe { ioctlsocket(raw_socket, FIONREAD, &raw mut available) };
+        if result != SOCKET_ERROR && available != 0 {
+            readable_handles.push((handle, descriptor));
+        }
+    }
+    let mut pollers = pollers
+        .pollers
+        .lock()
+        .map_err(|error| InternalError(error.to_string()))?;
+    for (handle, descriptor) in readable_handles {
+        if let Some(poller) = pollers.get_mut(&handle)
+            && poller.wakeup_descriptor == Some(descriptor)
+        {
+            poller.notified = true;
+        }
+    }
+    Ok(())
 }
 
 #[expect(unsafe_code)]
@@ -443,26 +479,67 @@ pub async fn wait<T: Thread + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ristretto_types::handles::{SocketHandle, SocketType};
 
-    #[test]
-    fn notification_returns_first_registration_once() -> std::io::Result<()> {
-        let pollers = Pollers::default();
-        pollers
-            .pollers
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    #[tokio::test]
+    async fn targeted_wakeup_does_not_notify_an_idle_selector() -> Result<()> {
+        let (vm, _thread) = crate::test::thread().await?;
+        let listener_a = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address_a = listener_a.local_addr()?;
+        let connect_a = tokio::spawn(tokio::net::TcpStream::connect(address_a));
+        let (source_a, _) = listener_a.accept().await?;
+        let mut sink_a = connect_a.await.map_err(std::io::Error::other)??;
+        let listener_b = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address_b = listener_b.local_addr()?;
+        let connect_b = tokio::spawn(tokio::net::TcpStream::connect(address_b));
+        let (source_b, _) = listener_b.accept().await?;
+        let _sink_b = connect_b.await.map_err(std::io::Error::other)??;
+        let source_fd_a = 8_101;
+        let source_fd_b = 8_103;
+        vm.socket_handles()
             .insert(
-                1,
+                source_fd_a,
+                SocketHandle::new(SocketType::TcpStream(Arc::new(source_a))),
+            )
+            .await?;
+        vm.socket_handles()
+            .insert(
+                source_fd_b,
+                SocketHandle::new(SocketType::TcpStream(Arc::new(source_b))),
+            )
+            .await?;
+        let vm_pollers = pollers(vm.as_ref())?;
+        {
+            let mut registered = vm_pollers
+                .pollers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            registered.insert(
+                101,
                 Poller {
-                    registrations: HashMap::from([(41, EPOLL_IN), (42, EPOLL_OUT)]),
-                    wakeup_descriptor: Some(41),
+                    registrations: HashMap::from([(i64::from(source_fd_a), EPOLL_IN)]),
+                    wakeup_descriptor: Some(i64::from(source_fd_a)),
                     notified: false,
                 },
             );
-
-        pollers.notify_all().map_err(std::io::Error::other)?;
-        assert_eq!(Some(41), pollers.take_notification(1)?);
-        assert_eq!(None, pollers.take_notification(1)?);
+            registered.insert(
+                102,
+                Poller {
+                    registrations: HashMap::from([(i64::from(source_fd_b), EPOLL_IN)]),
+                    wakeup_descriptor: Some(i64::from(source_fd_b)),
+                    notified: false,
+                },
+            );
+        }
+        // This is the wakeup write for selector A's sink end. Selector B's pipe is idle and must
+        // not receive the global notification that the old notify_all implementation broadcast.
+        tokio::io::AsyncWriteExt::write_all(&mut sink_a, &[1]).await?;
+        notify(vm.as_ref(), i64::from(8_102)).await?;
+        assert_eq!(
+            vm_pollers.take_notification(101)?,
+            Some(i64::from(source_fd_a))
+        );
+        assert_eq!(vm_pollers.take_notification(102)?, None);
         Ok(())
     }
 }

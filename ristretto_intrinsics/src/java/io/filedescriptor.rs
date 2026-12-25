@@ -173,11 +173,27 @@ pub async fn close_0<T: Thread + 'static>(
     {
         if handle.mode != ristretto_types::handles::FileModeFlags::READ_ONLY {
             let mut file_handle: File = handle.try_into()?;
-            file_handle.flush().await?;
+            if let Err(error) = file_handle.flush().await {
+                return Err(close_flush_error(error));
+            }
         }
     }
 
     Ok(None)
+}
+
+/// Preserve the Win32/OS error code when FileDescriptor.close0 can't flush a writable handle.
+///
+/// A bare `?` on `tokio::fs::File::flush` used the generic `From<std::io::Error>` conversion,
+/// which turns every flush failure into `InternalError("uncategorized error")` and loses the
+/// original handle error. Closing a channel is a Java I/O boundary, so surface an IOException.
+#[cfg(not(target_family = "wasm"))]
+fn close_flush_error(error: std::io::Error) -> ristretto_types::Error {
+    let detail = match error.raw_os_error() {
+        Some(code) => format!("FileDescriptor.close0 flush failed: {error} (os error {code})"),
+        None => format!("FileDescriptor.close0 flush failed: {error}"),
+    };
+    IoException(detail).into()
 }
 
 #[intrinsic_method("java/io/FileDescriptor.getAppend(I)Z", GreaterThanOrEqual(JAVA_11))]
@@ -417,5 +433,17 @@ mod tests {
             "expected SyncFailedException, got {error:?}"
         );
         Ok(())
+    }
+
+    #[test]
+    fn test_close_flush_error_preserves_os_code_as_ioexception() {
+        let error = close_flush_error(std::io::Error::from_raw_os_error(6));
+        let ristretto_types::Error::JavaError(java_error) = error else {
+            panic!("close flush failure must be a Java error");
+        };
+        assert_eq!(java_error.class_name(), "java.io.IOException");
+        let message = java_error.to_string();
+        assert!(message.contains("FileDescriptor.close0 flush failed"), "{message}");
+        assert!(message.contains("os error 6"), "{message}");
     }
 }

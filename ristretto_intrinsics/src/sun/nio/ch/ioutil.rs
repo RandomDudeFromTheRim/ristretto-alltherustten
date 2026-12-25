@@ -482,12 +482,12 @@ pub async fn write_1<T: Thread + 'static>(
             let code = unsafe { WSAGetLastError() };
             let error = std::io::Error::from_raw_os_error(code);
             if error.kind() == std::io::ErrorKind::WouldBlock {
-                super::wepoll::notify(&*vm)?;
+                super::wepoll::notify(&*vm, i64::from(fd)).await?;
                 return Ok(Some(Value::Int(0)));
             }
             return Err(ristretto_types::JavaError::IoException(error.to_string()).into());
         }
-        super::wepoll::notify(&*vm)?;
+        super::wepoll::notify(&*vm, i64::from(fd)).await?;
         Ok(Some(Value::Int(result)))
     }
 }
