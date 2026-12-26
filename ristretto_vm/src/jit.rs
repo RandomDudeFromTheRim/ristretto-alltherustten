@@ -765,18 +765,26 @@ fn run_tier1_job(mut job: Tier1Job) {
         compiler.tier1_async_in_flight.remove(&key);
         return;
     }
-    compiler
+    let published_ok = compiler
         .fast_cache
         .entry(key)
         .or_insert(FastCacheEntry {
             declaring_class_ptr,
             inlined_class_ptrs,
             function: compiled,
-        });
+        })
+        .function
+        .is_some();
     if let Some(entry) = compiler.fast_invocations.get(&key) {
         entry.1.store(0, std::sync::atomic::Ordering::Relaxed);
     }
     compiler.tier1_async_in_flight.remove(&key);
+    drop(_publication);
+    if published_ok {
+        job.inliner.ctx.reg_vm_cache.evict_for_jit(method, |bci, tid| {
+            compiler.record_call_receiver(key, bci, tid);
+        });
+    }
 }
 
 #[cfg(any(
@@ -2038,6 +2046,74 @@ impl Compiler {
         )
     }
 
+    /// Returns a compact estimate of JIT cache metadata bytes:
+    /// `(live_ic, ret_ic, live_code, ret_code, ret_count, deopt_bytes, call_loc_bytes, mega_bytes, owners_count, live_count)`.
+    #[must_use]
+    pub(crate) fn memory_summary(
+        &self,
+    ) -> (usize, usize, usize, usize, usize, usize, usize, usize, usize, usize) {
+        use std::mem::size_of;
+        let ic_bytes = |f: &ristretto_jit::fast::FastFunction| -> usize {
+            let ic = f.ic_table();
+            size_of::<ristretto_jit::fast::FastIcTable>()
+                + ic.allocs.len() * size_of::<ristretto_jit::fast::AllocIc>()
+                + ic.fields.len() * size_of::<ristretto_jit::fast::FieldIc>()
+                + ic.statics.len() * size_of::<ristretto_jit::fast::StaticIc>()
+                + ic.type_checks.len() * size_of::<ristretto_jit::fast::TypeCheckIc>()
+                + ic.aastores.len() * size_of::<ristretto_jit::fast::AastoreIc>()
+                + ic.ldcs.len() * size_of::<ristretto_jit::fast::LdcIc>()
+                + ic.calls.len() * size_of::<ristretto_jit::fast::CallIc>()
+                + ic.indys.len() * size_of::<ristretto_jit::fast::IndyIc>()
+                + ic.inline_frames.len() * size_of::<ristretto_jit::fast::InlineFrameEntry>()
+        };
+        let mut live_ic = 0usize;
+        let mut live_code = 0usize;
+        let mut live_count = 0usize;
+        let mut deopt_bytes = 0usize;
+        let mut call_loc_bytes = 0usize;
+        let mut mega_bytes = 0usize;
+        let mut owners_count = 0usize;
+        for entry in self.fast_cache.iter() {
+            if let Some(f) = &entry.value().function {
+                live_count += 1;
+                live_ic += ic_bytes(f);
+                live_code += f.code_bytes();
+                let (d, cl, m, o) = f.ic_table().estimated_extra_bytes();
+                deopt_bytes += d;
+                call_loc_bytes += cl;
+                mega_bytes += m;
+                owners_count += o;
+            }
+        }
+        let retired = self
+            .retired_fast_functions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut ret_ic = 0usize;
+        let mut ret_code = 0usize;
+        for (_, _, _, f) in retired.iter() {
+            ret_ic += ic_bytes(f);
+            ret_code += f.code_bytes();
+            let (d, cl, m, o) = f.ic_table().estimated_extra_bytes();
+            deopt_bytes += d;
+            call_loc_bytes += cl;
+            mega_bytes += m;
+            owners_count += o;
+        }
+        (
+            live_ic,
+            ret_ic,
+            live_code,
+            ret_code,
+            retired.len(),
+            deopt_bytes,
+            call_loc_bytes,
+            mega_bytes,
+            owners_count,
+            live_count,
+        )
+    }
+
     /// Handles a Register-VM deoptimization trap for `method_ptr`, evicting the deoptimized
     /// compiled function, redirecting caller `CallIc`s, and preventing infinite deopt loops.
     #[cfg(any(
@@ -3005,6 +3081,9 @@ impl Compiler {
             0
         };
         drop(retired);
+        ctx.reg_vm_cache.evict_for_jit(method, |bci, tid| {
+            self.record_call_receiver(key, bci, tid);
+        });
         if old_addr != 0 {
             self.patch_upgraded_target_callers(old_addr, &tier2_fn);
         }
@@ -3710,6 +3789,12 @@ impl Compiler {
         // post-Tier-1 executions rather than immediately triggering on the first call after Tier-1.
         if let Some(entry) = self.fast_invocations.get(&key) {
             entry.1.store(0, std::sync::atomic::Ordering::Relaxed);
+        }
+        drop(_publication);
+        if published.is_some() {
+            inliner.ctx.reg_vm_cache.evict_for_jit(method, |bci, tid| {
+                self.record_call_receiver(key, bci, tid);
+            });
         }
         if cfg!(target_family = "wasm")
             && let Some(func) = &published

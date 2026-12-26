@@ -149,6 +149,9 @@ impl ClassHeapValue {
     }
 
     /// Returns the raw [`ObjectHeader`] pointer if this entry holds a non-null, uncleared object.
+    ///
+    /// Lock-free and safe to call from GC tracing/class-unloading hooks (including while
+    /// `GarbageCollector::reference_lock` is held).
     #[inline]
     #[must_use]
     pub fn raw_header(&self) -> *mut ObjectHeader {
@@ -156,7 +159,7 @@ impl ClassHeapValue {
             Self::Strong(Value::Object(Some(obj))) => obj.header_ptr(),
             Self::Strong(_) => std::ptr::null_mut(),
             Self::Unrooted { header, weak } => {
-                if weak.is_cleared() {
+                if weak.target_header_raw().is_null() {
                     std::ptr::null_mut()
                 } else {
                     header.0
@@ -167,13 +170,16 @@ impl ClassHeapValue {
 
     /// Returns the raw [`ObjectHeader`] pointer if this entry holds an unrooted, uncleared object,
     /// or null for strong/cleared entries.
+    ///
+    /// Lock-free and safe to call from GC tracing/class-unloading hooks (including while
+    /// `GarbageCollector::reference_lock` is held).
     #[inline]
     #[must_use]
     pub fn unrooted_header_raw(&self) -> *mut ObjectHeader {
         match self {
             Self::Strong(_) => std::ptr::null_mut(),
             Self::Unrooted { header, weak } => {
-                if weak.is_cleared() {
+                if weak.target_header_raw().is_null() {
                     std::ptr::null_mut()
                 } else {
                     header.0
@@ -183,10 +189,12 @@ impl ClassHeapValue {
     }
 
     /// Returns `true` if this entry holds an unrooted reference that has been cleared by GC.
+    ///
+    /// Lock-free and safe to call from GC tracing/class-unloading hooks.
     #[inline]
     #[must_use]
     pub fn is_cleared(&self) -> bool {
-        matches!(self, Self::Unrooted { weak, .. } if weak.is_cleared())
+        matches!(self, Self::Unrooted { weak, .. } if weak.target_header_raw().is_null())
     }
 
     /// Fires an off-heap SATB barrier when overwriting an unrooted entry.

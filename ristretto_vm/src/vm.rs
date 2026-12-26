@@ -103,7 +103,8 @@ pub struct VM {
     string_pool: StringPool,
     /// Call site cache for caching resolved call sites.
     call_site_cache: CallSiteCache,
-    pub(crate) resolved_constants: ReferenceCache<OnceLock<Result<ClassHeapValue, ClassHeapValue>>>,
+    pub(crate) resolved_constants:
+        ReferenceCache<OnceLock<Box<Result<ClassHeapValue, ClassHeapValue>>>>,
     /// Method reference cache for caching resolved method references with access checks.
     method_ref_cache: MethodRefCache,
     /// Field reference cache for caching resolved field references.
@@ -380,7 +381,7 @@ impl VM {
             .for_each_unloadable_table(|_, table| {
                 for entry in table.entries() {
                     if let Some(outcome) = entry.get() {
-                        let hdr = match outcome {
+                        let hdr = match outcome.as_ref() {
                             Ok(val) | Err(val) => val.raw_header(),
                         };
                         if !hdr.is_null() {
@@ -398,30 +399,26 @@ impl VM {
     }
 
     fn trace_caches_for_class(&self, class_ptr: usize, visit: &mut dyn FnMut(*mut ObjectHeader)) {
-        self.resolved_constants.for_each_table(|ptr, table| {
-            if ptr != class_ptr {
-                return;
-            }
-            for entry in table.entries() {
-                if let Some(outcome) = entry.get() {
-                    let hdr = match outcome {
-                        Ok(val) | Err(val) => val.raw_header(),
-                    };
-                    if !hdr.is_null() {
-                        visit(hdr);
+        self.resolved_constants
+            .for_each_unloadable_for_class(class_ptr, |table| {
+                for entry in table.entries() {
+                    if let Some(outcome) = entry.get() {
+                        let hdr = match outcome.as_ref() {
+                            Ok(val) | Err(val) => val.raw_header(),
+                        };
+                        if !hdr.is_null() {
+                            visit(hdr);
+                        }
                     }
                 }
-            }
-        });
+            });
         self.call_site_cache.trace_for_class(class_ptr, visit);
-        self.method_ref_cache.for_each_table(|ptr, table| {
-            if ptr != class_ptr {
-                return;
-            }
-            for entry in table.entries() {
-                entry.visit_heap_refs(visit);
-            }
-        });
+        self.method_ref_cache
+            .for_each_unloadable_for_class(class_ptr, |table| {
+                for entry in table.entries() {
+                    entry.visit_heap_refs(visit);
+                }
+            });
     }
 
     fn on_full_sweep_complete(&self, collector: &GarbageCollector) {
@@ -475,6 +472,8 @@ impl VM {
                         entry.references_unloaded(&unloaded_class_ptrs, &unloaded_type_ids)
                     })
             });
+        self.reg_vm_cache
+            .prune_unloaded_classes(&unloaded_class_ptrs);
         if let Some(compiler) = &self.compiler {
             compiler.on_classes_unloaded(&unloaded_class_ptrs, &unloaded_type_ids);
         }
@@ -996,6 +995,14 @@ impl VM {
     /// JPMS access checks are performed at resolution time and cached.
     pub(crate) fn method_ref_cache(&self) -> &MethodRefCache {
         &self.method_ref_cache
+    }
+
+    pub(crate) fn string_pool_len(&self) -> usize {
+        self.string_pool.len()
+    }
+
+    pub(crate) fn call_site_cache_len(&self) -> usize {
+        self.call_site_cache.len()
     }
 
     /// Get the per-VM lazy Register-VM bytecode program cache.

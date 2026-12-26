@@ -39,7 +39,7 @@ enum FieldStorage {
 struct ReceiverChecks {
     first_type_id: AtomicU32,
     first: OnceLock<Arc<Class>>,
-    others: OnceLock<DashMap<usize, Arc<Class>>>,
+    others: OnceLock<Box<DashMap<usize, Arc<Class>>>>,
 }
 
 impl ReceiverChecks {
@@ -89,7 +89,7 @@ impl ReceiverChecks {
         let first = self.first.get_or_init(|| class.clone());
         if !Arc::ptr_eq(first, class) {
             self.others
-                .get_or_init(DashMap::new)
+                .get_or_init(|| Box::new(DashMap::new()))
                 .entry(Arc::as_ptr(class) as usize)
                 .or_insert_with(|| class.clone());
         }

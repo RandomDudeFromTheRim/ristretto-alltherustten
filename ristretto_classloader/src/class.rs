@@ -1114,6 +1114,74 @@ impl Class {
             .saturating_add(method_bytes)
     }
 
+    /// Deep Rust heap estimate for this class: `(cp_bytes, instr_bytes, attr_bytes, method_meta_bytes, code_tables_bytes, fast_code_bytes)`.
+    #[must_use]
+    pub fn estimated_deep_heap_bytes(&self) -> (usize, usize, usize, usize, usize, usize) {
+        use ristretto_classfile::attributes::Instruction;
+        let cp = &self.class_file.constant_pool;
+        let mut cp_bytes = cp.len() * size_of::<Constant<'static>>();
+        for idx in 1..=cp.len() {
+            if let Ok(cp_idx) = u16::try_from(idx)
+                && let Some(Constant::Utf8(s)) = cp.get(cp_idx)
+            {
+                cp_bytes += s.as_bytes().len();
+            }
+        }
+        let mut instr_bytes = 0usize;
+        let mut attr_bytes =
+            self.class_file.attributes.len() * size_of::<Attribute>();
+        for m in &self.class_file.methods {
+            attr_bytes += m.attributes.len() * size_of::<Attribute>();
+            for attr in &m.attributes {
+                if let Attribute::Code {
+                    code,
+                    exception_table,
+                    attributes,
+                    ..
+                } = attr
+                {
+                    instr_bytes += code.capacity() * size_of::<Instruction>();
+                    attr_bytes += exception_table.capacity() * 8
+                        + attributes.len() * size_of::<Attribute>();
+                    for sub in attributes {
+                        match sub {
+                            Attribute::LineNumberTable { line_numbers, .. } => {
+                                attr_bytes += line_numbers.capacity() * 4;
+                            }
+                            Attribute::StackMapTable { frames, .. } => {
+                                attr_bytes += frames.capacity() * 48;
+                            }
+                            Attribute::LocalVariableTable { variables, .. } => {
+                                attr_bytes += variables.capacity() * 12;
+                            }
+                            Attribute::LocalVariableTypeTable {
+                                variable_types, ..
+                            } => {
+                                attr_bytes += variable_types.capacity() * 12;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        let mut method_meta = size_of::<Self>()
+            + self.name_str.capacity()
+            + self.static_fields.capacity() * 16
+            + self.static_values.capacity() * 32
+            + self.object_fields.capacity() * 16
+            + self.methods.len() * 48;
+        let mut code_tables = 0usize;
+        let mut fast_code = 0usize;
+        for m in self.methods.values() {
+            let (base, tables, fast) = m.estimated_method_heap_bytes();
+            method_meta += base;
+            code_tables += tables;
+            fast_code += fast;
+        }
+        (cp_bytes, instr_bytes, attr_bytes, method_meta, code_tables, fast_code)
+    }
+
     /// Visits all off-heap managed references owned by this unloadable class during GC marking.
     ///
     /// Called synchronously by the GC class-unloading hook (for Young GC root scanning and during

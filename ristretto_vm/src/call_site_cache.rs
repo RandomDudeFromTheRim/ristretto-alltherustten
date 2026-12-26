@@ -107,6 +107,8 @@ type SiteEntry = OnceLock<Result<ClassHeapValue, LinkageFailure>>;
 #[derive(Debug, Default)]
 pub struct CallSiteCache {
     states: DashMap<CallSiteKey, Arc<SiteEntry>>,
+    /// Secondary index of unloadable call sites keyed by `class_ptr` for O(1) Full GC tracing.
+    unloadable_by_class: DashMap<usize, Vec<Arc<SiteEntry>>>,
     unloadable_count: AtomicUsize,
 }
 
@@ -128,15 +130,24 @@ impl CallSiteCache {
         Fut: Future<Output = Result<Value>>,
     {
         let unrooted = key.class.is_unloadable();
-        let entry = match self.states.entry(key) {
-            dashmap::mapref::entry::Entry::Occupied(occ) => occ.get().clone(),
+        let class_ptr = Arc::as_ptr(&key.class) as usize;
+        let (entry, inserted_unrooted) = match self.states.entry(key) {
+            dashmap::mapref::entry::Entry::Occupied(occ) => (occ.get().clone(), false),
             dashmap::mapref::entry::Entry::Vacant(vac) => {
+                let entry: Arc<SiteEntry> = Arc::default();
                 if unrooted {
                     self.unloadable_count.fetch_add(1, Ordering::Release);
                 }
-                vac.insert(Arc::default()).clone()
+                vac.insert(entry.clone());
+                (entry, unrooted)
             }
         };
+        if inserted_unrooted {
+            self.unloadable_by_class
+                .entry(class_ptr)
+                .or_default()
+                .push(entry.clone());
+        }
         if entry.get().is_none() {
             match resolver().await {
                 Ok(site) => {
@@ -201,14 +212,14 @@ impl CallSiteCache {
         if self.unloadable_count.load(Ordering::Acquire) == 0 {
             return;
         }
-        for entry in &self.states {
-            if entry.key().class.is_unloadable() {
-                Self::visit_entry(entry.value(), visit);
+        for entry in &self.unloadable_by_class {
+            for site in entry.value() {
+                Self::visit_entry(site, visit);
             }
         }
     }
 
-    /// Traces all unrooted `CallSite` entries owned by `class_ptr` during Full GC marking.
+    /// Traces all unrooted `CallSite` entries owned by `class_ptr` during Full GC marking in O(1).
     pub(crate) fn trace_for_class(
         &self,
         class_ptr: usize,
@@ -217,9 +228,9 @@ impl CallSiteCache {
         if self.unloadable_count.load(Ordering::Acquire) == 0 {
             return;
         }
-        for entry in &self.states {
-            if Arc::as_ptr(&entry.key().class) as usize == class_ptr {
-                Self::visit_entry(entry.value(), visit);
+        if let Some(entries) = self.unloadable_by_class.get(&class_ptr) {
+            for site in entries.value() {
+                Self::visit_entry(site, visit);
             }
         }
     }
@@ -230,6 +241,9 @@ impl CallSiteCache {
             return;
         }
         let mut removed_unloadable = 0usize;
+        for &class_ptr in unloaded_class_ptrs {
+            self.unloadable_by_class.remove(&class_ptr);
+        }
         self.states.retain(|key, _| {
             let class_ptr = Arc::as_ptr(&key.class) as usize;
             if unloaded_class_ptrs.contains(&class_ptr) {
@@ -250,6 +264,7 @@ impl CallSiteCache {
     /// Clear all cached call sites
     pub fn clear(&self) {
         self.states.clear();
+        self.unloadable_by_class.clear();
         self.unloadable_count.store(0, Ordering::Release);
     }
 

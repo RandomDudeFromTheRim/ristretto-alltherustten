@@ -755,7 +755,7 @@ pub(crate) fn execute_reg_batch<const ACCOUNT: bool>(
                     .resolved_constants
                     .get(cp)
                     .and_then(std::sync::OnceLock::get)
-                    .and_then(|entry| entry.as_ref().ok())
+                    .and_then(|entry| entry.as_ref().as_ref().ok())
                     .and_then(ristretto_classloader::ClassHeapValue::to_value);
                 if let Some(value) = cached {
                     let value = FrameValue::from_value(&value);
@@ -1762,7 +1762,7 @@ pub(crate) fn execute_reg_batch<const ACCOUNT: bool>(
                 let alloc_opt = cur_cached
                     .alloc_refs
                     .get(cp)
-                    .and_then(|e| e.instance.get())
+                    .and_then(|e| e.instance())
                     .map(|&(tid, size, extra, _)| (tid, size, extra));
                 if let Some((type_id, size, extra_flags)) = alloc_opt
                     && extra_flags == 0
@@ -1800,7 +1800,7 @@ pub(crate) fn execute_reg_batch<const ACCOUNT: bool>(
                 let tid_opt = cur_cached
                     .alloc_refs
                     .get(cp)
-                    .and_then(|e| e.ref_array.get())
+                    .and_then(|e| e.ref_array())
                     .map(|&(tid, _)| tid);
                 if let Some(type_id) = tid_opt {
                     if count_val < 0 {
@@ -1827,7 +1827,7 @@ pub(crate) fn execute_reg_batch<const ACCOUNT: bool>(
                 } else {
                     let entry = cur_cached.alloc_refs.get(cp);
                     let matched = entry
-                        .and_then(|entry| entry.type_check.get().copied())
+                        .and_then(|entry| entry.type_check())
                         .is_some_and(|check| match check {
                             flat_fast::CachedTypeCheck::AnyObject => true,
                             flat_fast::CachedTypeCheck::PrimitiveArray(tid)
@@ -1836,7 +1836,7 @@ pub(crate) fn execute_reg_batch<const ACCOUNT: bool>(
                             }
                         })
                         || entry
-                            .and_then(|entry| entry.type_check_class.get())
+                            .and_then(|entry| entry.type_check_class())
                             .and_then(|target| {
                                 let object_class = flat_fast::header_class_ref(gc, href)?;
                                 ristretto_types::try_is_assignable_from_sync(target, object_class)
@@ -1858,7 +1858,7 @@ pub(crate) fn execute_reg_batch<const ACCOUNT: bool>(
                 } else {
                     let entry = cur_cached.alloc_refs.get(cp);
                     let result = entry
-                        .and_then(|entry| entry.type_check.get().copied())
+                        .and_then(|entry| entry.type_check())
                         .and_then(|check| match check {
                             flat_fast::CachedTypeCheck::AnyObject => Some(1),
                             flat_fast::CachedTypeCheck::PrimitiveArray(tid) => {
@@ -1878,7 +1878,7 @@ pub(crate) fn execute_reg_batch<const ACCOUNT: bool>(
                             }
                         })
                         .or_else(|| {
-                            let target = entry?.type_check_class.get()?;
+                            let target = entry?.type_check_class()?;
                             let object_class = flat_fast::header_class_ref(gc, href)?;
                             ristretto_types::try_is_assignable_from_sync(target, object_class)
                                 .map(i32::from)

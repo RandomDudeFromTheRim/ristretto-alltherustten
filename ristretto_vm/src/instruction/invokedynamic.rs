@@ -587,7 +587,7 @@ pub(crate) async fn cached_constant<F: Future<Output = Result<Value>>>(
         return Err(crate::Error::InvalidConstantIndex(index));
     };
     if let Some(cached) = entry.get() {
-        return match cached {
+        return match cached.as_ref() {
             Ok(value) => value
                 .to_value()
                 .ok_or_else(|| crate::Error::InternalError("Collected cached constant".into())),
@@ -616,7 +616,7 @@ pub(crate) async fn cached_constant<F: Future<Output = Result<Value>>>(
             ))
         }
     };
-    match entry.get_or_init(|| resolved) {
+    match entry.get_or_init(|| Box::new(resolved)).as_ref() {
         Ok(value) => value
             .to_value()
             .ok_or_else(|| crate::Error::InternalError("Collected cached constant".into())),
@@ -1093,7 +1093,10 @@ mod tests {
                 "java/lang/NoSuchMethodError"
             );
             assert!(matches!(
-                entries.get(index).and_then(|entry| entry.get()),
+                entries
+                    .get(index)
+                    .and_then(|entry| entry.get())
+                    .map(Box::as_ref),
                 Some(Err(_))
             ));
         }

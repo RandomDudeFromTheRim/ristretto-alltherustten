@@ -675,7 +675,7 @@ fn exec_anewarray(
     let Some(entry) = ctx.refs.alloc_refs.get(cp_idx) else {
         return Some(OpsExit::Async(Instruction::Anewarray(cp_idx)));
     };
-    let Some(&(type_id, _)) = entry.ref_array.get() else {
+    let Some(&(type_id, _)) = entry.ref_array() else {
         return Some(OpsExit::Async(Instruction::Anewarray(cp_idx)));
     };
     let Some(top) = sp.checked_sub(1) else {
@@ -723,7 +723,7 @@ fn exec_checkcast(
         return None;
     }
     if let Some(entry) = ctx.refs.alloc_refs.get(cp_idx)
-        && let Some(&check) = entry.type_check.get()
+        && let Some(check) = entry.type_check()
     {
         let matched = match check {
             flat_fast::CachedTypeCheck::AnyObject => true,
@@ -760,7 +760,7 @@ fn exec_instanceof(
         return None;
     }
     if let Some(entry) = ctx.refs.alloc_refs.get(cp_idx)
-        && let Some(&check) = entry.type_check.get()
+        && let Some(check) = entry.type_check()
     {
         let flag = match check {
             flat_fast::CachedTypeCheck::AnyObject => Some(1),
@@ -3403,7 +3403,7 @@ fn execute_fast_ops(
             }
             FastOpcode::New => {
                 if let Some(entry) = ctx.refs.alloc_refs.get(op.u16_arg)
-                    && let Some(&(type_id, size, extra_flags, _)) = entry.instance.get()
+                    && let Some(&(type_id, size, extra_flags, _)) = entry.instance()
                     && extra_flags == 0
                     && let Some(href) = ctx.gc.try_alloc_flat_fast_unrooted(size, type_id, 0, 0)
                 {
@@ -4800,8 +4800,8 @@ mod tests {
             .alloc_refs
             .get(cp_idx_1)
             .expect("this_class must have an alloc_refs slot");
-        let _ = entry.ref_array.set((arr_tid, ref_arr_cls));
-        let _ = entry.type_check.set(flat_fast::CachedTypeCheck::AnyObject);
+        entry.set_ref_array((arr_tid, ref_arr_cls));
+        entry.set_type_check(flat_fast::CachedTypeCheck::AnyObject);
         let mut sp_a = 0usize;
         assert!(matches!(
             exec_anewarray(&ctx, &mut stack, &mut sp_a, cp_idx_1),
@@ -4845,7 +4845,7 @@ mod tests {
         // Uncached field/invoke/multianewarray/aastore async exits + `New` stack overflow.
         if let Some(entry) = refs.alloc_refs.get(cp_idx_1) {
             let obj_tid = flat_fast::header_type_id(obj_href);
-            let _ = entry.instance.set((obj_tid, 32, 0, obj_cls));
+            entry.set_instance((obj_tid, 32, 0, obj_cls));
         }
         assert!(matches!(
             execute_fast_ops(

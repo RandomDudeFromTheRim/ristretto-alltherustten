@@ -27,6 +27,13 @@ const MIN_UNBOUNDED_SOFT_HEAP_BYTES: usize = DEFAULT_ALLOCATION_THRESHOLD_BYTES;
 /// Minimum bounded soft heap target floor (256 KiB).
 const MIN_BOUNDED_TRIGGER_BYTES: usize = 256 * 1024;
 
+/// Maximum young allocation debt before triggering a concurrent Young GC (128 MiB).
+/// Bounding nursery debt prevents large `-Xms`/`-Xmx` heaps from committing 500+ MiB of
+/// short-lived young garbage into fresh 64 KiB Immix blocks before the first Young sweep,
+/// keeping committed RSS tight on constrained 8 GiB hosts (e.g. Raspberry Pi 5) while
+/// preserving 0 ms STW pauses.
+const MAX_YOUNG_DEBT_BYTES: usize = 128 * 1024 * 1024;
+
 /// Default DATAS headroom multiplier (`1.0` == 2x live set, matching `GOGC=100`).
 const DEFAULT_HEADROOM_MULTIPLIER: f64 = 1.0;
 const MIN_HEADROOM_MULTIPLIER: f64 = 0.35;
@@ -833,15 +840,21 @@ impl PacingController {
         }
 
         // Adaptive young debt trigger scales with DATAS headroom (`target - live`) so large
-        // unbounded heaps don't thrash every 8 MiB, while explicit non-default thresholds remain honored.
+        // unbounded heaps don't thrash every 8 MiB, while capping nursery debt at
+        // `MAX_YOUNG_DEBT_BYTES` so short-lived garbage is recycled before bloating committed Immix
+        // blocks on large `-Xms`/`-Xmx` heaps. Explicit non-default thresholds remain honored.
         let headroom = target.saturating_sub(live_bytes);
         let adaptive_debt = if soft_cap < usize::MAX {
-            headroom.max(target / 4).clamp(
-                MIN_BOUNDED_TRIGGER_BYTES.min(soft_cap),
-                (soft_cap / 2).max(MIN_BOUNDED_TRIGGER_BYTES),
-            )
+            let max_young = (soft_cap / 4)
+                .min(MAX_YOUNG_DEBT_BYTES)
+                .max(MIN_BOUNDED_TRIGGER_BYTES.min(soft_cap));
+            headroom
+                .max(target / 8)
+                .clamp(MIN_BOUNDED_TRIGGER_BYTES.min(soft_cap), max_young)
         } else {
-            headroom.max(target / 3).max(MIN_UNBOUNDED_SOFT_HEAP_BYTES)
+            headroom
+                .max(target / 3)
+                .clamp(MIN_UNBOUNDED_SOFT_HEAP_BYTES, MAX_YOUNG_DEBT_BYTES)
         };
 
         let debt_trigger = if is_default_threshold {

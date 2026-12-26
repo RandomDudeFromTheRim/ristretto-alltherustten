@@ -15,7 +15,9 @@ use crate::string_pool::StringPool;
 use crate::thread::Thread;
 use crate::{Configuration, Result, startup_trace};
 use portable_atomic::AtomicU64;
-use ristretto_classfile::{JAVA_8, JAVA_9, JAVA_17, JAVA_21, JAVA_PREVIEW_MINOR_VERSION, Version};
+use ristretto_classfile::{
+    Constant, JAVA_8, JAVA_9, JAVA_17, JAVA_21, JAVA_PREVIEW_MINOR_VERSION, Version,
+};
 use ristretto_classloader::manifest::{
     ADD_EXPORTS, ADD_OPENS, BOOT_CLASS_PATH, CLASS_PATH, LAUNCHER_AGENT_CLASS, MAIN_CLASS,
 };
@@ -210,10 +212,28 @@ impl VM {
                     member_handles: HandleManager::new(),
                     string_pool: StringPool::new(),
                     call_site_cache: CallSiteCache::new(),
-                    resolved_constants: ReferenceCache::new(),
-                    method_ref_cache: MethodRefCache::new(),
-                    field_ref_cache: FieldRefCache::new(),
-                    alloc_ref_cache: AllocRefCache::new(),
+                    resolved_constants: ReferenceCache::with_filter(|c| {
+                        matches!(
+                            c,
+                            Constant::String(_)
+                                | Constant::Class(_)
+                                | Constant::MethodType(_)
+                                | Constant::MethodHandle { .. }
+                                | Constant::Dynamic { .. }
+                        )
+                    }),
+                    method_ref_cache: MethodRefCache::with_filter(|c| {
+                        matches!(
+                            c,
+                            Constant::MethodRef { .. } | Constant::InterfaceMethodRef { .. }
+                        )
+                    }),
+                    field_ref_cache: FieldRefCache::with_filter(|c| {
+                        matches!(c, Constant::FieldRef { .. })
+                    }),
+                    alloc_ref_cache: AllocRefCache::with_filter(|c| {
+                        matches!(c, Constant::Class(_))
+                    }),
                     reg_vm_cache: Arc::new(crate::reg_vm::RegVmCache::new()),
                     object_array_type_id: std::sync::atomic::AtomicU32::new(0),
                     primitive_array_mirrors: std::array::from_fn(|_| OnceLock::new()),

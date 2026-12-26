@@ -40,21 +40,83 @@ pub(crate) enum CachedTypeCheck {
     },
 }
 
+/// Lazily allocated payload for [`AllocRefEntry`] so unused `Constant::Class` CP slots occupy
+/// only a single 16-byte `OnceLock<Box<...>>` instead of 96 bytes inline.
+#[derive(Debug, Default)]
+struct AllocRefSlots {
+    /// `(type_id, instance_size, extra_flags, class)` published only after class initialization.
+    instance: OnceLock<(u32, usize, u64, Arc<Class>)>,
+    /// `(array_type_id, array_class)` for 1D reference array allocation via `anewarray`.
+    ref_array: OnceLock<(u32, Arc<Class>)>,
+    /// Resolved target metadata for synchronous `checkcast` and `instanceof` fast paths.
+    type_check: OnceLock<CachedTypeCheck>,
+    /// Resolved target class for allocation-free synchronous subtype checks (interfaces,
+    /// non-final classes, and covariant reference arrays).
+    type_check_class: OnceLock<Arc<Class>>,
+}
+
 /// Cached allocation and type-check metadata for a class constant-pool entry.
 #[derive(Debug, Default)]
 pub(crate) struct AllocRefEntry {
-    /// `(type_id, instance_size, extra_flags, class)` published only after class initialization.
-    pub(crate) instance: OnceLock<(u32, usize, u64, Arc<Class>)>,
-    /// `(array_type_id, array_class)` for 1D reference array allocation via `anewarray`.
-    pub(crate) ref_array: OnceLock<(u32, Arc<Class>)>,
-    /// Resolved target metadata for synchronous `checkcast` and `instanceof` fast paths.
-    pub(crate) type_check: OnceLock<CachedTypeCheck>,
-    /// Resolved target class for allocation-free synchronous subtype checks (interfaces,
-    /// non-final classes, and covariant reference arrays).
-    pub(crate) type_check_class: OnceLock<Arc<Class>>,
+    slots: OnceLock<Box<AllocRefSlots>>,
 }
 
 impl AllocRefEntry {
+    #[inline]
+    fn get_or_init_slots(&self) -> &AllocRefSlots {
+        self.slots.get_or_init(|| Box::new(AllocRefSlots::default()))
+    }
+
+    #[inline]
+    pub(crate) fn instance(&self) -> Option<&(u32, usize, u64, Arc<Class>)> {
+        self.slots.get()?.instance.get()
+    }
+
+    #[inline]
+    pub(crate) fn set_instance(&self, value: (u32, usize, u64, Arc<Class>)) {
+        let _ = self.get_or_init_slots().instance.set(value);
+    }
+
+    #[inline]
+    pub(crate) fn ref_array(&self) -> Option<&(u32, Arc<Class>)> {
+        self.slots.get()?.ref_array.get()
+    }
+
+    #[inline]
+    pub(crate) fn set_ref_array(&self, value: (u32, Arc<Class>)) {
+        let _ = self.get_or_init_slots().ref_array.set(value);
+    }
+
+    #[inline]
+    pub(crate) fn type_check(&self) -> Option<CachedTypeCheck> {
+        self.slots.get()?.type_check.get().copied()
+    }
+
+    #[inline]
+    pub(crate) fn set_type_check(&self, value: CachedTypeCheck) {
+        let _ = self.get_or_init_slots().type_check.set(value);
+    }
+
+    #[inline]
+    pub(crate) fn type_check_class(&self) -> Option<&Arc<Class>> {
+        self.slots.get()?.type_check_class.get()
+    }
+
+    #[inline]
+    pub(crate) fn set_type_check_class(&self, value: Arc<Class>) {
+        let _ = self.get_or_init_slots().type_check_class.set(value);
+    }
+
+    /// Estimates extra heap bytes owned by this slot (for diagnostics).
+    #[must_use]
+    pub(crate) fn estimated_extra_bytes(&self) -> usize {
+        if self.slots.get().is_some() {
+            size_of::<AllocRefSlots>()
+        } else {
+            0
+        }
+    }
+
     /// Returns `true` if any cached allocation or type-check target references an unloaded class
     /// or `TypeTable` ID.
     pub(crate) fn references_unloaded(
@@ -62,24 +124,27 @@ impl AllocRefEntry {
         unloaded_class_ptrs: &AHashSet<usize>,
         unloaded_type_ids: &AHashSet<u32>,
     ) -> bool {
-        if let Some((tid, _, _, class)) = self.instance.get()
+        let Some(slots) = self.slots.get() else {
+            return false;
+        };
+        if let Some((tid, _, _, class)) = slots.instance.get()
             && (unloaded_type_ids.contains(tid)
                 || unloaded_class_ptrs.contains(&(Arc::as_ptr(class) as usize)))
         {
             return true;
         }
-        if let Some((tid, class)) = self.ref_array.get()
+        if let Some((tid, class)) = slots.ref_array.get()
             && (unloaded_type_ids.contains(tid)
                 || unloaded_class_ptrs.contains(&(Arc::as_ptr(class) as usize)))
         {
             return true;
         }
-        if let Some(CachedTypeCheck::ExactClass { type_id, .. }) = self.type_check.get()
+        if let Some(CachedTypeCheck::ExactClass { type_id, .. }) = slots.type_check.get()
             && unloaded_type_ids.contains(type_id)
         {
             return true;
         }
-        if let Some(class) = self.type_check_class.get()
+        if let Some(class) = slots.type_check_class.get()
             && unloaded_class_ptrs.contains(&(Arc::as_ptr(class) as usize))
         {
             return true;
@@ -341,7 +406,7 @@ mod tests {
 
         let entry_inst = AllocRefEntry::default();
         assert!(!entry_inst.references_unloaded(&empty_ptrs, &empty_tids));
-        let _ = entry_inst.instance.set((101, 24, 0, Arc::clone(&cls)));
+        entry_inst.set_instance((101, 24, 0, Arc::clone(&cls)));
         assert!(!entry_inst.references_unloaded(&empty_ptrs, &empty_tids));
         let mut tids = AHashSet::new();
         tids.insert(101);
@@ -351,7 +416,7 @@ mod tests {
         assert!(entry_inst.references_unloaded(&ptrs, &empty_tids));
 
         let entry_arr = AllocRefEntry::default();
-        let _ = entry_arr.ref_array.set((202, Arc::clone(&arr_cls)));
+        entry_arr.set_ref_array((202, Arc::clone(&arr_cls)));
         assert!(!entry_arr.references_unloaded(&empty_ptrs, &empty_tids));
         tids.insert(202);
         assert!(entry_arr.references_unloaded(&empty_ptrs, &tids));
@@ -359,7 +424,7 @@ mod tests {
         assert!(entry_arr.references_unloaded(&ptrs, &empty_tids));
 
         let entry_tc = AllocRefEntry::default();
-        let _ = entry_tc.type_check.set(CachedTypeCheck::ExactClass {
+        entry_tc.set_type_check(CachedTypeCheck::ExactClass {
             type_id: 303,
             is_final_non_array: true,
         });

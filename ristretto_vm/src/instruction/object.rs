@@ -310,7 +310,7 @@ pub(crate) async fn new(
     if matches!(class.is_initialized(), Ok(true))
         && let Ok(entries) = frame.alloc_refs()
         && let Some(entry) = entries.get(index)
-        && entry.instance.get().is_none()
+        && entry.instance().is_none()
         && let (Ok(type_id), Ok(layout)) = (class.gc_type_id(gc), class.instance_layout())
     {
         let size = layout.instance_size as usize;
@@ -319,9 +319,7 @@ pub(crate) async fn new(
         } else {
             0
         };
-        let _ = entry
-            .instance
-            .set((type_id, size, extra_flags, class.clone()));
+        entry.set_instance((type_id, size, extra_flags, class.clone()));
     }
     // Allocate object with all instance fields zeroed (does NOT call constructor)
     let object = GcObject::try_new_instance_async(gc, &class).await?;
@@ -353,8 +351,8 @@ fn cache_type_check(
     let Some(entry) = entries.get(class_index) else {
         return;
     };
-    let _ = entry.type_check_class.set(target.clone());
-    if entry.type_check.get().is_some() {
+    entry.set_type_check_class(target.clone());
+    if entry.type_check().is_some() {
         return;
     }
     let cached = if target.name() == "java/lang/Object" {
@@ -390,7 +388,7 @@ fn cache_type_check(
         None
     };
     if let Some(cached) = cached {
-        let _ = entry.type_check.set(cached);
+        entry.set_type_check(cached);
     }
 }
 

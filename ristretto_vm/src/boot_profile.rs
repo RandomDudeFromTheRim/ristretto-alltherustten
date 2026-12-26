@@ -1051,6 +1051,8 @@ pub fn write_snapshot(vm: &VM, path: &Path) -> std::io::Result<()> {
         metrics.compiled_code_bytes.load(Ordering::Relaxed)
     );
     if let Ok(stats) = vm.garbage_collector().statistics() {
+        let (arena_snap, old_gen_bytes, handle_index_len, global_roots_len) =
+            vm.garbage_collector().memory_snapshot();
         let _ = writeln!(
             out,
             "  gc_total_ms={:.3} gc_concurrent_ms={:.3} gc_pause_ms={:.3} gc_young={} gc_full={} gc_old={} gc_steps={} allocated_bytes={} live_bytes={}",
@@ -1063,6 +1065,127 @@ pub fn write_snapshot(vm: &VM, path: &Path) -> std::io::Result<()> {
             stats.collection_steps,
             stats.total_allocated_bytes,
             stats.bytes_live
+        );
+        let reg_vm_mb = vm.reg_vm_cache().estimated_heap_bytes() as f64 / (1024.0 * 1024.0);
+        let (
+            jit_ic_mb,
+            ret_ic_mb,
+            jit_code_mb,
+            ret_code_mb,
+            ret_cnt,
+            deopt_mb,
+            call_loc_mb,
+            mega_mb,
+            owners_cnt,
+            live_cnt,
+        ) = vm
+            .compiler()
+            .map_or((0.0, 0.0, 0.0, 0.0, 0, 0.0, 0.0, 0.0, 0, 0), |c| {
+                let (li, ri, lc, rc, rn, db, clb, mb, oc, livec) = c.memory_summary();
+                let to_mb = |b: usize| b as f64 / (1024.0 * 1024.0);
+                (
+                    to_mb(li),
+                    to_mb(ri),
+                    to_mb(lc),
+                    to_mb(rc),
+                    rn,
+                    to_mb(db),
+                    to_mb(clb),
+                    to_mb(mb),
+                    oc,
+                    livec,
+                )
+            });
+        let _ = writeln!(
+            out,
+            "  gc_mem: slab_all={} ({:.1}MB) slab_active={} ({:.1}MB) slab_free={} ({:.1}MB) committed_blocks={} ext_los_count={} ext_los_mb={:.1} old_gen_mb={:.1} handle_index={} global_roots={} reg_vm_entries={} reg_vm_mb={:.1} jit_live={} jit_ic_mb={:.1} ret_ic_mb={:.1} jit_code_mb={:.1} ret_code_mb={:.1} retired={} deopt_mb={:.1} call_loc_mb={:.1} mega_mb={:.1} owners={}",
+            arena_snap.slab_all_blocks,
+            (arena_snap.slab_all_blocks * arena_snap.block_size) as f64 / (1024.0 * 1024.0),
+            arena_snap.slab_active_blocks,
+            (arena_snap.slab_active_blocks * arena_snap.block_size) as f64 / (1024.0 * 1024.0),
+            arena_snap.slab_free_blocks,
+            (arena_snap.slab_free_blocks * arena_snap.block_size) as f64 / (1024.0 * 1024.0),
+            arena_snap.committed_blocks,
+            arena_snap.external_los_count,
+            arena_snap.external_los_bytes as f64 / (1024.0 * 1024.0),
+            old_gen_bytes as f64 / (1024.0 * 1024.0),
+            handle_index_len,
+            global_roots_len,
+            vm.reg_vm_cache().len(),
+            reg_vm_mb,
+            live_cnt,
+            jit_ic_mb,
+            ret_ic_mb,
+            jit_code_mb,
+            ret_code_mb,
+            ret_cnt,
+            deopt_mb,
+            call_loc_mb,
+            mega_mb,
+            owners_cnt
+        );
+        let (_, _, rc_bytes) = vm.resolved_constants.memory_stats(|slot| {
+            if slot.get().is_some() {
+                size_of::<
+                    Result<
+                        ristretto_classloader::ClassHeapValue,
+                        ristretto_classloader::ClassHeapValue,
+                    >,
+                >()
+            } else {
+                0
+            }
+        });
+        let (_, _, mr_bytes) = vm
+            .method_ref_cache()
+            .memory_stats(crate::method_ref_cache::MethodRefEntry::estimated_extra_bytes);
+        let (_, _, fr_bytes) = vm.field_ref_cache().memory_stats(|slot| {
+            if slot.get().is_some() {
+                size_of::<crate::field_ref_cache::ResolvedFieldRef>()
+            } else {
+                0
+            }
+        });
+        let (_, _, ar_bytes) = vm
+            .alloc_ref_cache()
+            .memory_stats(crate::flat_fast::AllocRefEntry::estimated_extra_bytes);
+        let (nat_cnt, nat_live, nat_quar) = ristretto_types::VM::native_memory(vm).memory_stats();
+        let (mut cf_cp, mut cf_instr, mut cf_attr, mut cf_meta, mut cf_tables, mut cf_fast, mut cf_cnt) =
+            (0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
+        if let Some(reg) = vm.cached_class_registry() {
+            for cls in reg.all_mirrors() {
+                cf_cnt += 1;
+                let (cp, ins, attr, meta, tab, fast) = cls.estimated_deep_heap_bytes();
+                cf_cp += cp;
+                cf_instr += ins;
+                cf_attr += attr;
+                cf_meta += meta;
+                cf_tables += tab;
+                cf_fast += fast;
+            }
+        }
+        let to_mb = |b: usize| b as f64 / (1024.0 * 1024.0);
+        let _ = writeln!(
+            out,
+            "  vm_mem: ref_caches={:.1}MB (rc={:.1} mr={:.1} fr={:.1} ar={:.1}) classes={} class_heap={:.1}MB (cp={:.1} instr={:.1} attr={:.1} meta={:.1} tables={:.1} fast_code={:.1}) native_mem={:.1}MB (cnt={} quar={:.1}MB) string_pool={} call_sites={}",
+            to_mb(rc_bytes + mr_bytes + fr_bytes + ar_bytes),
+            to_mb(rc_bytes),
+            to_mb(mr_bytes),
+            to_mb(fr_bytes),
+            to_mb(ar_bytes),
+            cf_cnt,
+            to_mb(cf_cp + cf_instr + cf_attr + cf_meta + cf_tables + cf_fast),
+            to_mb(cf_cp),
+            to_mb(cf_instr),
+            to_mb(cf_attr),
+            to_mb(cf_meta),
+            to_mb(cf_tables),
+            to_mb(cf_fast),
+            to_mb(nat_live),
+            nat_cnt,
+            to_mb(nat_quar),
+            vm.string_pool_len(),
+            vm.call_site_cache_len(),
         );
     }
     ristretto_intrinsics::mh_profile::write_report(&mut out);

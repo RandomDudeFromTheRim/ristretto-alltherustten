@@ -462,7 +462,7 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                     let (parameters, param_types_for_mh, ret_type, recv_tid) = if let Some((p, pt, rt, rtid)) = pre_rooted {
                         (p, pt, rt, rtid)
                     } else {
-                        let desc = JavaStr::cow_from_str(&resolved.method_descriptor);
+                        let desc = JavaStr::cow_from_str(resolved.method_descriptor());
                         let (param_types, ret_type) = FieldType::parse_method_descriptor(&desc)?;
                         let mut parameters = Vec::with_capacity(raw_args_for_async.len());
                         let mut arg_iter = raw_args_for_async.iter().copied();
@@ -778,7 +778,7 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                             recv,
                             recv_tid,
                             resolved.method.name(),
-                            &resolved.method_descriptor,
+                            resolved.method_descriptor(),
                         )
                         .await
                     } else {

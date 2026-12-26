@@ -1877,6 +1877,36 @@ impl FastIcTable {
         (entries, total)
     }
 
+    /// Estimates extra heap bytes owned by this IC table outside its fixed slice headers:
+    /// `(deopt_sites_bytes, call_site_locations_bytes, megamorphic_bytes, owners_len)`.
+    #[must_use]
+    pub fn estimated_extra_bytes(&self) -> (usize, usize, usize, usize) {
+        let mut deopt_bytes = 0usize;
+        if let Some(sites) = self.deopt_sites.get() {
+            deopt_bytes += sites.len() * size_of::<DeoptSite>();
+            for site in sites.iter() {
+                deopt_bytes += site.frames.len() * size_of::<DeoptFrameDesc>();
+                for frame in site.frames.iter() {
+                    deopt_bytes += frame.locals.len() * size_of::<(u16, FastValueKind)>();
+                    deopt_bytes += frame.stack.len() * size_of::<FastValueKind>();
+                }
+            }
+        }
+        let call_loc_bytes = self
+            .call_site_locations
+            .get()
+            .map_or(0, |locs| locs.len() * size_of::<(usize, usize, u32)>());
+        let mega_bytes = if self.has_megamorphic.load(Ordering::Relaxed) {
+            self.megamorphic
+                .read()
+                .map_or(0, |m| m.capacity() * (size_of::<(usize, u32, usize)>() + 1))
+        } else {
+            0
+        };
+        let owners_len = self.owners.lock().map_or(0, |o| o.len());
+        (deopt_bytes, call_loc_bytes, mega_bytes, owners_len)
+    }
+
     /// Returns `true` if any megamorphic call site in this table has accumulated enough dynamic
     /// receiver frequency samples to justify Top-K partial megamorphic specialization.
     #[must_use]

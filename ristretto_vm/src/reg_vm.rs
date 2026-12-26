@@ -38,7 +38,7 @@ pub(crate) struct CachedRegMethod {
     pub(crate) alloc_refs: Arc<ClassReferences<AllocRefEntry>>,
     /// Resolved `ldc` reference constants for this exact class-file version.
     pub(crate) resolved_constants:
-        Arc<ClassReferences<OnceLock<Result<ClassHeapValue, ClassHeapValue>>>>,
+        Arc<ClassReferences<OnceLock<Box<Result<ClassHeapValue, ClassHeapValue>>>>>,
     /// Per-call-site monomorphic inline cache (`call_ics.len() == program.call_sites.len()`).
     pub(crate) call_ics: Box<[OnceLock<RegCallIcTarget>]>,
 }
@@ -185,9 +185,118 @@ impl RegVmCache {
         out
     }
 
+    /// Evicts a JIT-compiled method's lowered `RegProgram` from the Tier-0 cache while first
+    /// forwarding any recorded receiver `type_id` profiles to `on_profile(bci, type_id)` so
+    /// subsequent Tier-2 compilations preserve 100% of Tier-0 speculative profile data.
+    ///
+    /// If the method ever deoptimizes, [`Self::get_or_lower`] re-lowers it lazily on demand.
+    #[cfg(any(
+        target_family = "wasm",
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )
+    ))]
+    pub(crate) fn evict_for_jit(
+        &self,
+        method: &Arc<Method>,
+        mut on_profile: impl FnMut(u32, u32),
+    ) {
+        let key = Arc::as_ptr(method) as usize;
+        let Some((_, Some(cached))) = self.entries.remove(&key) else {
+            return;
+        };
+        for site in cached.program.call_sites.iter() {
+            let Some(prof) = cached
+                .program
+                .profile
+                .call_sites
+                .get(usize::from(site.profile_idx))
+            else {
+                continue;
+            };
+            if prof.overflow.load(std::sync::atomic::Ordering::Relaxed) > 0 {
+                continue;
+            }
+            let t0 = prof.type_id_0.load(std::sync::atomic::Ordering::Relaxed);
+            let t1 = prof.type_id_1.load(std::sync::atomic::Ordering::Relaxed);
+            if t0 == 0 && t1 == 0 {
+                continue;
+            }
+            if let Some(bci) = method.instruction_offset(site.jvm_idx as usize)
+                && let Ok(bci_u32) = u32::try_from(bci)
+            {
+                if t0 != 0 {
+                    on_profile(bci_u32, t0);
+                }
+                if t1 != 0 && t1 != t0 {
+                    on_profile(bci_u32, t1);
+                }
+            }
+        }
+    }
+
+    /// Removes cached Register-VM entries belonging to unloaded classes (called after Full GC).
+    pub(crate) fn prune_unloaded_classes(&self, unloaded_class_ptrs: &ahash::AHashSet<usize>) {
+        if unloaded_class_ptrs.is_empty() {
+            return;
+        }
+        self.entries.retain(|_, entry| match entry {
+            Some(cached) => {
+                let class_ptr = Arc::as_ptr(cached.method_refs.class()) as usize;
+                !unloaded_class_ptrs.contains(&class_ptr)
+                    && !cached.method_refs.is_invalidated()
+                    && !cached.field_refs.is_invalidated()
+                    && !cached.alloc_refs.is_invalidated()
+                    && !cached.resolved_constants.is_invalidated()
+            }
+            None => true,
+        });
+    }
+
     /// Invalidates all cached Register-VM programs and inline caches (called on class redefinition).
     pub(crate) fn invalidate_all(&self) {
         self.entries.clear();
+    }
+
+    #[must_use]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[must_use]
+    pub(crate) fn estimated_heap_bytes(&self) -> usize {
+        use std::mem::size_of;
+        let mut total = self.entries.len() * (size_of::<usize>() + size_of::<Option<Arc<CachedRegMethod>>>());
+        for entry in &self.entries {
+            if let Some(cached) = entry.value() {
+                let p = &cached.program;
+                total += size_of::<CachedRegMethod>()
+                    + size_of::<RegProgram>()
+                    + cached.call_ics.len() * size_of::<OnceLock<RegCallIcTarget>>()
+                    + p.ops.len() * size_of::<ir::RegOp>()
+                    + p.param_local_slots.len()
+                    + p.const_i64.len() * 8
+                    + p.const_f64.len() * 8
+                    + p.table_switches.len() * size_of::<ir::RegTableSwitch>()
+                    + p.lookup_switches.len() * size_of::<ir::RegLookupSwitch>()
+                    + p.call_sites.len() * size_of::<ir::RegCallSite>()
+                    + p.call_arg_regs.len()
+                    + p.sync_entries.len() * size_of::<ir::SyncEntry>()
+                    + p.sync_slots.len() * size_of::<ir::SyncSlot>()
+                    + p.jvm_to_reg_pc.len() * 4
+                    + p.jvm_entry_sp.len() * 2
+                    + p.osr_headers.len() * 8
+                    + p.profile.call_sites.len() * size_of::<ir::CallSiteProfile>();
+            }
+        }
+        total
     }
 }
 

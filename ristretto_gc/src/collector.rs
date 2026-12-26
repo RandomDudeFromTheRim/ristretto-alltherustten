@@ -832,6 +832,20 @@ impl GarbageCollector {
         self.old_gen_bytes.load(Ordering::Relaxed)
     }
 
+    /// Returns a point-in-time snapshot of arena blocks, external LOS, handle index, and global roots.
+    #[must_use]
+    pub fn memory_snapshot(&self) -> (crate::arena::ArenaMemorySnapshot, usize, usize, u64) {
+        let arena = self.arena.memory_snapshot();
+        let handle_index_len = self
+            .handle_index
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len();
+        let global_roots_len = self.global_roots.total_registrations();
+        let old_gen_bytes = self.old_gen_bytes.load(Ordering::Relaxed);
+        (arena, old_gen_bytes, handle_index_len, global_roots_len)
+    }
+
     /// Current G1-style Initiating Heap Occupancy threshold (bytes) for concurrent old/full GC.
     #[must_use]
     pub fn ihop_threshold_bytes(&self) -> usize {

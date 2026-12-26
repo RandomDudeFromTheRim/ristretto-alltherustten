@@ -537,6 +537,24 @@ impl Method {
     pub fn attributes(&self) -> &Vec<Attribute> {
         &self.definition.attributes
     }
+
+    /// Estimates Rust heap bytes owned by this `Method` and its lazily built bytecode caches
+    /// (excluding the shared `ClassFile` instruction vector, which is counted at the `Class` level).
+    #[must_use]
+    pub fn estimated_method_heap_bytes(&self) -> (usize, usize, usize) {
+        let base = size_of::<Self>() + self.name.capacity() + self.descriptor.capacity();
+        let tables = self.code_tables.get().map_or(0, |t| {
+            (t.instruction_offsets.len() + t.instruction_indices.len() + t.branch_targets.len())
+                * size_of::<u16>()
+        });
+        let fast = if self.fast_code.0.get().is_some() {
+            // Each FastOp is 8 bytes, plus 1-to-1 with Method::code().
+            self.code().len() * 8
+        } else {
+            0
+        };
+        (base, tables, fast)
+    }
 }
 
 impl Display for Method {

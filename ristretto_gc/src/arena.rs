@@ -24,8 +24,11 @@ pub use block::{BlockHeader, INLINE_CARDS_OFFSET, OBJ_START_BITMAP_OFFSET};
 pub(crate) use los::ArenaLosSpan;
 pub(crate) use los::{ExternalLosEntry, LargeAllocation};
 
-use crate::error::{Error, Result};
+#[cfg(not(all(windows, not(miri))))]
+use crate::error::Error;
+use crate::error::Result;
 use crate::header::{HEADER_SIZE, ObjectHeader};
+#[cfg(not(all(windows, not(miri))))]
 use std::alloc::{Layout, alloc_zeroed, dealloc};
 #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
 use std::collections::BTreeMap;
@@ -185,11 +188,120 @@ impl Drop for ContiguousState {
     }
 }
 
+#[cfg(all(unix, target_pointer_width = "64", not(miri)))]
+/// Advises the OS to release physical payload pages of a free 64 KiB block while keeping page 0
+/// (which holds [`BlockHeader`]) resident. Respects the runtime OS page size (`sysconf(_SC_PAGESIZE)`),
+/// so 4 KiB (x86_64), 16 KiB (Raspberry Pi 5 / Apple Silicon), and 64 KiB ARM64 kernels all pass a
+/// page-aligned address to `madvise(MADV_DONTNEED)` without `EINVAL`.
+pub(super) unsafe fn unix_madvise_dontneed_payload(block_ptr: *mut u8) {
+    use std::sync::OnceLock;
+    static HEADER_PREFIX: OnceLock<usize> = OnceLock::new();
+    let prefix = *HEADER_PREFIX.get_or_init(|| {
+        // SAFETY: `sysconf(_SC_PAGESIZE)` has no preconditions.
+        let raw = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        let page_size = usize::try_from(raw).ok().filter(|&p| p.is_power_of_two()).unwrap_or(4096);
+        let mask = page_size - 1;
+        (BLOCK_HEADER_SIZE.max(page_size) + mask) & !mask
+    });
+    if BLOCK_SIZE > prefix {
+        // SAFETY: `block_ptr` is `BLOCK_SIZE`-aligned (a multiple of `page_size`), `prefix` is a
+        // multiple of `page_size` >= `BLOCK_HEADER_SIZE`, and `BLOCK_SIZE - prefix` stays within
+        // the exclusively owned free block.
+        unsafe {
+            libc::madvise(
+                block_ptr.add(prefix).cast(),
+                BLOCK_SIZE - prefix,
+                libc::MADV_DONTNEED,
+            );
+        }
+    }
+}
+
+#[cfg(all(windows, not(miri)))]
+mod win_slab_vm {
+    use super::{BLOCK_MASK, BLOCK_SIZE, BlockHeader};
+    use crate::error::{Error, Result};
+    use std::ffi::c_void;
+    use std::ptr::{self, NonNull};
+
+    const MEM_COMMIT: u32 = 0x0000_1000;
+    const MEM_RESERVE: u32 = 0x0000_2000;
+    const MEM_RELEASE: u32 = 0x0000_8000;
+    const PAGE_READWRITE: u32 = 0x04;
+
+    unsafe extern "system" {
+        fn VirtualAlloc(
+            lp_address: *mut c_void,
+            dw_size: usize,
+            fl_allocation_type: u32,
+            fl_protect: u32,
+        ) -> *mut c_void;
+        fn VirtualFree(lp_address: *mut c_void, dw_size: usize, dw_free_type: u32) -> i32;
+    }
+
+    /// Allocates a zeroed, 64 KiB-aligned Immix block directly from the Windows virtual memory
+    /// manager, bypassing general-purpose heap allocators (such as `mimalloc`) whose over-aligned
+    /// 64 KiB page slices otherwise inflate committed memory ~3-4x.
+    pub(super) fn alloc_slab_block() -> Result<NonNull<BlockHeader>> {
+        // SAFETY: `VirtualAlloc` with `lp_address = NULL` reserves and commits a fresh zeroed
+        // 64 KiB region aligned to Windows' 64 KiB allocation granularity.
+        let raw = unsafe {
+            VirtualAlloc(
+                ptr::null_mut(),
+                BLOCK_SIZE,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE,
+            )
+        };
+        let Some(nn) = NonNull::new(raw.cast::<BlockHeader>()) else {
+            return Err(Error::OutOfMemory);
+        };
+        if (nn.as_ptr() as usize) & BLOCK_MASK != 0 {
+            // SAFETY: release unexpectedly misaligned allocation before failing closed.
+            unsafe {
+                let _ = VirtualFree(raw, 0, MEM_RELEASE);
+            }
+            return Err(Error::OutOfMemory);
+        }
+        Ok(nn)
+    }
+
+    /// Releases a slab block allocated by [`alloc_slab_block`] immediately back to Windows.
+    pub(super) unsafe fn free_slab_block(ptr: NonNull<BlockHeader>) {
+        // SAFETY: `ptr` was returned by `VirtualAlloc(MEM_RESERVE | MEM_COMMIT)` and is exclusively owned.
+        unsafe {
+            let _ = VirtualFree(ptr.as_ptr().cast(), 0, MEM_RELEASE);
+        }
+    }
+}
+
+#[cfg(not(all(windows, not(miri))))]
+fn alloc_slab_block() -> Result<NonNull<BlockHeader>> {
+    let layout = Layout::from_size_align(BLOCK_SIZE, BLOCK_SIZE).map_err(|_| Error::OutOfMemory)?;
+    // SAFETY: non-zero power-of-two aligned layout.
+    let raw = unsafe { alloc_zeroed(layout) };
+    NonNull::new(raw.cast::<BlockHeader>()).ok_or(Error::OutOfMemory)
+}
+
+#[cfg(not(all(windows, not(miri))))]
+unsafe fn free_slab_block(ptr: NonNull<BlockHeader>) {
+    if let Ok(layout) = Layout::from_size_align(BLOCK_SIZE, BLOCK_SIZE) {
+        // SAFETY: `ptr` was allocated with `layout` and is exclusively owned.
+        unsafe {
+            dealloc(ptr.as_ptr().cast(), layout);
+        }
+    }
+}
+
+#[cfg(all(windows, not(miri)))]
+use win_slab_vm::{alloc_slab_block, free_slab_block};
+
 /// Slab-allocated Immix blocks used on 32-bit targets, Miri, non-Unix platforms, and as an
 /// unbounded overflow fallback when the 64-bit Unix contiguous `mmap` reservation fills up.
 #[expect(clippy::struct_field_names, reason = "explicit block pool roles")]
 struct SlabState {
-    all_blocks: Vec<NonNull<BlockHeader>>,
+    /// All currently allocated slab blocks keyed by base address for O(1) deallocation removal.
+    all_blocks: HashMap<usize, NonNull<BlockHeader>>,
     free_blocks: Vec<NonNull<BlockHeader>>,
     /// Active 64 KiB-aligned Immix slab blocks keyed by base address for O(1) lookup.
     active_blocks: HashMap<usize, NonNull<BlockHeader>>,
@@ -202,14 +314,11 @@ unsafe impl Sync for SlabState {}
 
 impl Drop for SlabState {
     fn drop(&mut self) {
-        let Ok(layout) = Layout::from_size_align(BLOCK_SIZE, BLOCK_SIZE) else {
-            return;
-        };
-        for block in &self.all_blocks {
-            // SAFETY: every block in `all_blocks` was initialized and allocated with `layout`.
+        for block in self.all_blocks.values() {
+            // SAFETY: every block in `all_blocks` was initialized and allocated by `alloc_slab_block`.
             unsafe {
                 block.as_ref().free_drop_list();
-                dealloc(block.as_ptr().cast(), layout);
+                free_slab_block(*block);
             }
         }
     }
@@ -218,7 +327,7 @@ impl Drop for SlabState {
 impl SlabState {
     fn new() -> Self {
         Self {
-            all_blocks: Vec::new(),
+            all_blocks: HashMap::new(),
             free_blocks: Vec::new(),
             active_blocks: HashMap::new(),
         }
@@ -237,13 +346,7 @@ impl SlabState {
             self.active_blocks.insert(block.as_ptr() as usize, block);
             return Ok(block.as_ptr());
         }
-        let layout =
-            Layout::from_size_align(BLOCK_SIZE, BLOCK_SIZE).map_err(|_| Error::OutOfMemory)?;
-        // SAFETY: non-zero aligned layout.
-        let raw = unsafe { alloc_zeroed(layout) };
-        let Some(ptr) = NonNull::new(raw.cast::<BlockHeader>()) else {
-            return Err(Error::OutOfMemory);
-        };
+        let ptr = alloc_slab_block()?;
         // SAFETY: freshly allocated zeroed block, exclusively owned here.
         unsafe {
             (&mut *ptr.as_ptr()).init(u32::MAX, 1, BLOCK_STATE_ALLOCATING);
@@ -251,14 +354,22 @@ impl SlabState {
                 .tams_cycle_id
                 .store(tams_cycle_id, Ordering::Release);
         }
-        self.all_blocks.push(ptr);
-        self.active_blocks.insert(ptr.as_ptr() as usize, ptr);
+        let addr = ptr.as_ptr() as usize;
+        self.all_blocks.insert(addr, ptr);
+        self.active_blocks.insert(addr, ptr);
         Ok(ptr.as_ptr())
     }
 
     fn reclaim_blocks(&mut self, freed: &[*mut BlockHeader], decommit_excess: bool) {
-        const MAX_CACHED_FREE_SLABS: usize = 64;
-        let layout = Layout::from_size_align(BLOCK_SIZE, BLOCK_SIZE).ok();
+        const MAX_CACHED_FREE_SLABS_DECOMMIT: usize = 64;
+        // Keep up to 32 MiB (512 × 64 KiB) of warm empty slabs for zero-syscall TLAB reuse
+        // between young cycles; immediately release excess empty slabs above that cap.
+        const MAX_HOT_FREE_SLABS: usize = 512;
+        let max_keep = if decommit_excess {
+            MAX_CACHED_FREE_SLABS_DECOMMIT
+        } else {
+            MAX_HOT_FREE_SLABS
+        };
         let mut to_dealloc = Vec::new();
         for &blk in freed {
             // SAFETY: `blk` is a valid empty block owned exclusively by sweep.
@@ -267,29 +378,52 @@ impl SlabState {
             }
             if let Some(nn) = NonNull::new(blk) {
                 self.active_blocks.remove(&(blk as usize));
-                if decommit_excess && self.free_blocks.len() >= MAX_CACHED_FREE_SLABS {
+                if self.free_blocks.len() >= max_keep {
                     to_dealloc.push(nn);
                 } else {
                     self.free_blocks.push(nn);
                 }
             }
         }
-        if !to_dealloc.is_empty()
-            && let Some(layout) = layout
-        {
-            for nn in to_dealloc {
-                if let Some(pos) = self.all_blocks.iter().position(|&b| b == nn) {
-                    self.all_blocks.swap_remove(pos);
-                }
-                // SAFETY: `nn` is empty, removed from `active_blocks` and `all_blocks`, and
-                // was allocated with `layout`.
-                unsafe {
-                    nn.as_ref().free_drop_list();
-                    dealloc(nn.as_ptr().cast(), layout);
-                }
+        for nn in to_dealloc {
+            self.all_blocks.remove(&(nn.as_ptr() as usize));
+            // SAFETY: `nn` is empty, removed from `active_blocks` and `all_blocks`, and
+            // was allocated by `alloc_slab_block`.
+            unsafe {
+                nn.as_ref().free_drop_list();
+                free_slab_block(nn);
             }
         }
     }
+
+    fn trim_free_blocks(&mut self, keep_free: usize) -> usize {
+        let mut trimmed = 0usize;
+        while self.free_blocks.len() > keep_free {
+            let Some(nn) = self.free_blocks.pop() else {
+                break;
+            };
+            self.all_blocks.remove(&(nn.as_ptr() as usize));
+            // SAFETY: `nn` is exclusively owned in `free_blocks` and removed from `all_blocks`.
+            unsafe {
+                nn.as_ref().free_drop_list();
+                free_slab_block(nn);
+            }
+            trimmed += 1;
+        }
+        trimmed
+    }
+}
+
+/// Point-in-time arena memory footprint breakdown for diagnostics.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ArenaMemorySnapshot {
+    pub block_size: usize,
+    pub committed_blocks: usize,
+    pub slab_all_blocks: usize,
+    pub slab_active_blocks: usize,
+    pub slab_free_blocks: usize,
+    pub external_los_count: usize,
+    pub external_los_bytes: usize,
 }
 
 /// Managed heap arena backing Immix blocks, coalescing LOS spans, card table, and external LOS.
@@ -585,6 +719,46 @@ impl Arena {
     #[must_use]
     pub fn committed_blocks(&self) -> usize {
         self.committed_blocks.load(Ordering::Relaxed)
+    }
+
+    /// Returns a point-in-time snapshot of arena slab and external LOS allocations.
+    #[must_use]
+    pub fn memory_snapshot(&self) -> ArenaMemorySnapshot {
+        #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
+        let (slab_all_blocks, slab_active_blocks, slab_free_blocks) = {
+            let s = self
+                .overflow_slabs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (s.all_blocks.len(), s.active_blocks.len(), s.free_blocks.len())
+        };
+        #[cfg(not(all(unix, target_pointer_width = "64", not(miri))))]
+        let (slab_all_blocks, slab_active_blocks, slab_free_blocks) = {
+            let s = self
+                .slabs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (s.all_blocks.len(), s.active_blocks.len(), s.free_blocks.len())
+        };
+        let (external_los_count, external_los_bytes) = {
+            let los = self
+                .external_los
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let bytes = los
+                .iter()
+                .fold(0usize, |acc, e| acc.saturating_add(e.charged_bytes));
+            (los.len(), bytes)
+        };
+        ArenaMemorySnapshot {
+            block_size: BLOCK_SIZE,
+            committed_blocks: self.committed_blocks.load(Ordering::Relaxed),
+            slab_all_blocks,
+            slab_active_blocks,
+            slab_free_blocks,
+            external_los_count,
+            external_los_bytes,
+        }
     }
 
     /// Acquires a fresh empty 64 KiB Immix block for a TLAB (state = `BLOCK_STATE_ALLOCATING`),
@@ -888,13 +1062,7 @@ impl Arena {
                             // SAFETY: block is free; advise OS to drop physical pages to lower RSS.
                             unsafe {
                                 let ptr = state.base.as_ptr().add(idx * BLOCK_SIZE);
-                                if BLOCK_SIZE > 4096 {
-                                    libc::madvise(
-                                        ptr.add(4096).cast(),
-                                        BLOCK_SIZE - 4096,
-                                        libc::MADV_DONTNEED,
-                                    );
-                                }
+                                unix_madvise_dontneed_payload(ptr);
                             }
                         }
                         coalesce_free_span(&mut state.free_spans, idx, 1);
@@ -1161,18 +1329,11 @@ impl Arena {
             .push(block);
     }
 
-    /// Trims excess idle cached single blocks above `target_keep_bytes`, advising the OS via
-    /// `madvise(MADV_DONTNEED)` to release physical payload pages while keeping `BlockHeader`
-    /// resident and coalescing freed blocks back into `free_spans` (DATAS RSS shrink).
-    ///
-    /// Returns the number of 64 KiB blocks trimmed (always `0` on Wasm/Miri/non-Unix).
-    #[cfg_attr(
-        not(all(unix, target_pointer_width = "64", not(miri))),
-        expect(
-            clippy::unused_self,
-            reason = "contiguous Unix arenas trim idle mmap singles while slab targets are a no-op"
-        )
-    )]
+    /// Trims excess idle cached single blocks above `target_keep_bytes`:
+    /// - On 64-bit Unix: advises the OS via page-size-aware `madvise(MADV_DONTNEED)` to release
+    ///   physical payload pages while keeping `BlockHeader` resident and coalescing into `free_spans`.
+    /// - On Windows / slab targets: immediately releases excess `free_blocks` back to the OS
+    ///   (`VirtualFree` on Windows, `dealloc` elsewhere).
     pub(crate) fn trim_idle_blocks_to_target(&self, target_keep_bytes: usize) -> usize {
         #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
         {
@@ -1194,19 +1355,29 @@ impl Arena {
                 // SAFETY: `idx` is an exclusively owned free block; keep page 0 (`BlockHeader`) resident.
                 unsafe {
                     let ptr = state.base.as_ptr().add(idx * BLOCK_SIZE);
-                    if BLOCK_SIZE > 4096 {
-                        libc::madvise(ptr.add(4096).cast(), BLOCK_SIZE - 4096, libc::MADV_DONTNEED);
-                    }
+                    unix_madvise_dontneed_payload(ptr);
                 }
                 coalesce_free_span(&mut state.free_spans, idx, 1);
                 trimmed += 1;
+            }
+            drop(state);
+            if self.has_overflow_slabs.load(Ordering::Acquire) {
+                let mut overflow = self
+                    .overflow_slabs
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                trimmed += overflow.trim_free_blocks(keep_singles.min(64));
             }
             trimmed
         }
         #[cfg(not(all(unix, target_pointer_width = "64", not(miri))))]
         {
-            let _ = target_keep_bytes;
-            0
+            let keep_free = (target_keep_bytes / BLOCK_SIZE / 4).clamp(8, 256);
+            let mut slabs = self
+                .slabs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            slabs.trim_free_blocks(keep_free)
         }
     }
 

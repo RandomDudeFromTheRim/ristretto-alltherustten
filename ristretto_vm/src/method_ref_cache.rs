@@ -88,7 +88,7 @@ pub struct ResolvedMethodRef {
     /// Checked receiver targets, published only after successful dispatch.
     pub dispatch: ReceiverCache,
     /// Successful special selection for this caller's symbolic reference.
-    special_target: OnceLock<SpecialTarget>,
+    special_target: OnceLock<Box<SpecialTarget>>,
     /// The class that declares the method.
     pub declaring_class: Arc<Class>,
     /// The resolved method.
@@ -101,10 +101,9 @@ pub struct ResolvedMethodRef {
     pub(crate) is_object_init: bool,
     /// The kind of invocation.
     pub invoke_kind: InvokeKind,
-    /// Method name (cached for error messages).
-    pub method_name: String,
-    /// Method descriptor (cached for error messages).
-    pub method_descriptor: String,
+    /// Call-site descriptor override for signature-polymorphic invocations (e.g. `MethodHandle.invokeExact`);
+    /// `None` for normal calls where `self.method.descriptor()` is identical.
+    polymorphic_descriptor: Option<Box<str>>,
     /// Whether this is a polymorphic method (e.g., `MethodHandle.invoke`). Cached to avoid
     /// `HashMap` lookup at invocation time.
     pub is_polymorphic: bool,
@@ -140,8 +139,6 @@ impl ResolvedMethodRef {
         method_descriptor: String,
         intrinsic: Option<IntrinsicMethod>,
     ) -> Self {
-        let method_name = method.name().to_string();
-
         // Check if this is a polymorphic method (cached lookup)
         let is_polymorphic = POLYMORPHIC_METHODS
             .get(&(declaring_class.name(), method.name()))
@@ -159,6 +156,11 @@ impl ResolvedMethodRef {
         } else {
             (method.parameters().len(), method.return_type().is_some())
         };
+        let polymorphic_descriptor = if is_polymorphic && method_descriptor != method.descriptor() {
+            Some(method_descriptor.into_boxed_str())
+        } else {
+            None
+        };
 
         let can_inline_interpret = method_can_inline_interpret(&method, intrinsic);
         let is_object_init = is_object_init_method(&declaring_class, &method);
@@ -173,13 +175,29 @@ impl ResolvedMethodRef {
             can_inline_interpret,
             is_object_init,
             invoke_kind,
-            method_name,
-            method_descriptor,
+            polymorphic_descriptor,
             is_polymorphic,
             call_site_type: None,
             param_count,
             has_return_type,
         }
+    }
+
+    /// Returns the method name (borrowing directly from `self.method` with zero duplication).
+    #[inline]
+    #[must_use]
+    pub fn method_name(&self) -> &str {
+        self.method.name()
+    }
+
+    /// Returns the call-site method descriptor (borrowing from `self.method` except for
+    /// signature-polymorphic sites whose descriptor differs from the declared method).
+    #[inline]
+    #[must_use]
+    pub fn method_descriptor(&self) -> &str {
+        self.polymorphic_descriptor
+            .as_deref()
+            .unwrap_or_else(|| self.method.descriptor())
     }
 
     /// Returns `true` if a signature-polymorphic call-site `MethodType` is attached to this entry.
@@ -229,7 +247,7 @@ impl ResolvedMethodRef {
     #[inline]
     #[must_use]
     pub(crate) fn special_target_fast(&self) -> Option<&SpecialTarget> {
-        self.special_target.get()
+        self.special_target.get().map(Box::as_ref)
     }
 
     /// Select after checking the receiver for null, and cache only successful selections.
@@ -257,12 +275,14 @@ impl ResolvedMethodRef {
             .copied();
         let can_inline_interpret = method_can_inline_interpret(&target.method, intrinsic);
         let is_object_init = is_object_init_method(&target.declaring_class, &target.method);
-        Ok(self.special_target.get_or_init(|| SpecialTarget {
-            class: target.declaring_class,
-            method: target.method,
-            intrinsic,
-            can_inline_interpret,
-            is_object_init,
+        Ok(self.special_target.get_or_init(|| {
+            Box::new(SpecialTarget {
+                class: target.declaring_class,
+                method: target.method,
+                intrinsic,
+                can_inline_interpret,
+                is_object_init,
+            })
         }))
     }
 
@@ -284,44 +304,47 @@ impl ResolvedMethodRef {
 }
 
 /// Each invocation kind is validated independently, even when bytecodes share a CP index.
+///
+/// The common case (single `InvokeKind` per CP slot) occupies only `primary`; the rare case of
+/// multiple invocation kinds sharing a CP slot allocates `extra` lazily.
 #[derive(Debug, Default)]
 pub struct MethodRefEntry {
-    r#static: OnceLock<Arc<ResolvedMethodRef>>,
-    special: OnceLock<Arc<ResolvedMethodRef>>,
-    r#virtual: OnceLock<Arc<ResolvedMethodRef>>,
-    interface: OnceLock<Arc<ResolvedMethodRef>>,
+    primary: OnceLock<Arc<ResolvedMethodRef>>,
+    extra: OnceLock<Box<[OnceLock<Arc<ResolvedMethodRef>>; 4]>>,
 }
 
 impl MethodRefEntry {
-    fn slot(&self, kind: InvokeKind) -> &OnceLock<Arc<ResolvedMethodRef>> {
-        match kind {
-            InvokeKind::Static => &self.r#static,
-            InvokeKind::Special => &self.special,
-            InvokeKind::Virtual => &self.r#virtual,
-            InvokeKind::Interface => &self.interface,
-        }
-    }
-
+    #[inline]
     pub fn get(&self, kind: InvokeKind) -> Option<&Arc<ResolvedMethodRef>> {
-        self.slot(kind).get()
+        let first = self.primary.get()?;
+        if first.invoke_kind == kind {
+            return Some(first);
+        }
+        self.extra.get()?.get(kind as usize)?.get()
     }
 
     pub fn store(&self, resolved: Arc<ResolvedMethodRef>) -> Arc<ResolvedMethodRef> {
-        self.slot(resolved.invoke_kind)
-            .get_or_init(|| resolved)
-            .clone()
+        let kind = resolved.invoke_kind;
+        let first = self.primary.get_or_init(|| resolved.clone());
+        if first.invoke_kind == kind {
+            return first.clone();
+        }
+        let extra = self
+            .extra
+            .get_or_init(|| Box::new(std::array::from_fn(|_| OnceLock::new())));
+        extra[kind as usize].get_or_init(|| resolved).clone()
     }
 
     /// Visits unrooted heap references across all populated invoke kinds in this slot.
     pub(crate) fn visit_heap_refs(&self, visit: &mut dyn FnMut(*mut ObjectHeader)) {
-        for slot in [
-            &self.r#static,
-            &self.special,
-            &self.r#virtual,
-            &self.interface,
-        ] {
-            if let Some(resolved) = slot.get() {
-                resolved.visit_heap_refs(visit);
+        if let Some(first) = self.primary.get() {
+            first.visit_heap_refs(visit);
+        }
+        if let Some(extra) = self.extra.get() {
+            for slot in extra.iter() {
+                if let Some(resolved) = slot.get() {
+                    resolved.visit_heap_refs(visit);
+                }
             }
         }
     }
@@ -331,17 +354,46 @@ impl MethodRefEntry {
         &self,
         unloaded_class_ptrs: &AHashSet<usize>,
     ) -> bool {
-        [
-            &self.r#static,
-            &self.special,
-            &self.r#virtual,
-            &self.interface,
-        ]
-        .into_iter()
-        .any(|slot| {
-            slot.get()
-                .is_some_and(|r| r.references_unloaded_classes(unloaded_class_ptrs))
+        if self
+            .primary
+            .get()
+            .is_some_and(|r| r.references_unloaded_classes(unloaded_class_ptrs))
+        {
+            return true;
+        }
+        self.extra.get().is_some_and(|extra| {
+            extra.iter().any(|slot| {
+                slot.get()
+                    .is_some_and(|r| r.references_unloaded_classes(unloaded_class_ptrs))
+            })
         })
+    }
+
+    /// Estimates extra heap bytes owned by resolved entries in this slot (for diagnostics).
+    pub(crate) fn estimated_extra_bytes(&self) -> usize {
+        let ref_bytes = |r: &ResolvedMethodRef| -> usize {
+            size_of::<ResolvedMethodRef>()
+                + r.polymorphic_descriptor.as_ref().map_or(0, |s| s.len())
+                + if r.special_target.get().is_some() {
+                    size_of::<SpecialTarget>()
+                } else {
+                    0
+                }
+                + r.dispatch.estimated_extra_bytes()
+        };
+        let mut total = 0usize;
+        if let Some(first) = self.primary.get() {
+            total += ref_bytes(first);
+        }
+        if let Some(extra) = self.extra.get() {
+            total += size_of::<[OnceLock<Arc<ResolvedMethodRef>>; 4]>();
+            for slot in extra.iter() {
+                if let Some(resolved) = slot.get() {
+                    total += ref_bytes(resolved);
+                }
+            }
+        }
+        total
     }
 }
 
@@ -363,9 +415,12 @@ pub struct ReceiverTarget {
 
 /// The first slot is monomorphic; three additional slots cover small polymorphic sites.
 /// Once full, misses use normal lookup without replacing or growing the cache.
+///
+/// The 4-slot inline cache array is heap-allocated lazily on first `store`, keeping
+/// `InvokeKind::Static`/`Special` and uncalled virtual/interface `ResolvedMethodRef` entries tiny.
 #[derive(Debug, Default)]
 pub struct ReceiverCache {
-    targets: [OnceLock<ReceiverTarget>; 4],
+    targets: OnceLock<Box<[OnceLock<ReceiverTarget>; 4]>>,
 }
 
 impl ReceiverCache {
@@ -383,7 +438,8 @@ impl ReceiverCache {
         if tid == 0 {
             return None;
         }
-        for (idx, slot) in self.targets.iter().enumerate() {
+        let targets = self.targets.get()?;
+        for (idx, slot) in targets.iter().enumerate() {
             let target = slot.get()?;
             if target.receiver_type_id == tid {
                 #[expect(clippy::cast_possible_truncation, reason = "targets has 4 slots")]
@@ -395,8 +451,9 @@ impl ReceiverCache {
 
     #[inline]
     pub fn get_slot_by_ref(&self, receiver_class: &Class) -> Option<(u8, &ReceiverTarget)> {
+        let targets = self.targets.get()?;
         let ptr = std::ptr::from_ref(receiver_class);
-        for (idx, slot) in self.targets.iter().enumerate() {
+        for (idx, slot) in targets.iter().enumerate() {
             let target = slot.get()?;
             if std::ptr::eq(Arc::as_ptr(&target.receiver_class), ptr) {
                 #[expect(clippy::cast_possible_truncation, reason = "targets has 4 slots")]
@@ -408,7 +465,7 @@ impl ReceiverCache {
 
     #[inline]
     pub fn get_slot(&self, idx: u8) -> Option<&ReceiverTarget> {
-        self.targets.get(usize::from(idx))?.get()
+        self.targets.get()?.get(usize::from(idx))?.get()
     }
 
     #[inline]
@@ -424,7 +481,10 @@ impl ReceiverCache {
         if target.receiver_class.is_unloadable() || target.class.is_unloadable() {
             return;
         }
-        for slot in &self.targets {
+        let targets = self
+            .targets
+            .get_or_init(|| Box::new(std::array::from_fn(|_| OnceLock::new())));
+        for slot in targets.iter() {
             if let Some(cached) = slot.get() {
                 if Arc::ptr_eq(&cached.receiver_class, &target.receiver_class) {
                     return;
@@ -451,12 +511,23 @@ impl ReceiverCache {
         &self,
         unloaded_class_ptrs: &AHashSet<usize>,
     ) -> bool {
-        self.targets.iter().any(|slot| {
+        let Some(targets) = self.targets.get() else {
+            return false;
+        };
+        targets.iter().any(|slot| {
             slot.get().is_some_and(|target| {
                 unloaded_class_ptrs.contains(&(Arc::as_ptr(&target.receiver_class) as usize))
                     || unloaded_class_ptrs.contains(&(Arc::as_ptr(&target.class) as usize))
             })
         })
+    }
+
+    pub(crate) fn estimated_extra_bytes(&self) -> usize {
+        if self.targets.get().is_some() {
+            size_of::<[OnceLock<ReceiverTarget>; 4]>()
+        } else {
+            0
+        }
     }
 }
 

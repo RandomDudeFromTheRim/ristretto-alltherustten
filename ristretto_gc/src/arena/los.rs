@@ -489,7 +489,7 @@ impl Arena {
                 // SAFETY: within arena mapping.
                 unsafe {
                     let ptr = state.base.as_ptr().add(idx * BLOCK_SIZE);
-                    libc::madvise(ptr.add(4096).cast(), BLOCK_SIZE - 4096, libc::MADV_DONTNEED);
+                    super::unix_madvise_dontneed_payload(ptr);
                 }
             }
         }

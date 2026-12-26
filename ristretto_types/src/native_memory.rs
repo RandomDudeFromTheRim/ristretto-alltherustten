@@ -1740,6 +1740,23 @@ impl NativeMemory {
         self.read_with(address, len, |_| ()).is_some()
     }
 
+    /// Returns `(live_alloc_count, live_backing_bytes, quarantined_bytes)` for memory diagnostics.
+    #[must_use]
+    pub fn memory_stats(&self) -> (usize, usize, usize) {
+        let guard = self.memory.read();
+        let mut live_bytes = 0usize;
+        for buf_lock in guard.values() {
+            live_bytes += buf_lock.read().backing_len();
+        }
+        let live_count = guard.len();
+        drop(guard);
+        #[cfg(not(target_family = "wasm"))]
+        let quarantined_bytes = self.freed.read().quarantined_bytes;
+        #[cfg(target_family = "wasm")]
+        let quarantined_bytes = 0usize;
+        (live_count, live_bytes, quarantined_bytes)
+    }
+
     /// Invokes `f` with the raw host pointer and byte length of the live allocation slice
     /// `[address, address + len)` while holding the allocation's read lock so the backing
     /// buffer remains pinned and cannot be freed concurrently.

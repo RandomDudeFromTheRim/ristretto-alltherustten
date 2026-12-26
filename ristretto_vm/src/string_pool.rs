@@ -49,7 +49,9 @@ impl StringPool {
                 let mut strings = self.strings.write();
                 let lookup_key = pending.as_ref().map(|(k, _)| k);
                 match lookup_key.and_then(|k| strings.get(k)) {
-                    Some(existing) if !existing.is_cleared() => Some(existing.clone()),
+                    Some(existing) if !existing.target_header_raw().is_null() => {
+                        Some(existing.clone())
+                    }
                     _ => {
                         if let Some((k, w)) = pending.take() {
                             strings.insert(k, w);
@@ -103,11 +105,10 @@ impl StringPool {
     /// Removes all entries whose weak `java.lang.String` reference has been cleared by GC.
     pub fn prune_cleared(&self) {
         let mut strings = self.strings.write();
-        strings.retain(|_, weak| !weak.is_cleared());
+        strings.retain(|_, weak| !weak.target_header_raw().is_null());
     }
 
     /// Returns the current number of entries stored in the pool (for tests and diagnostics).
-    #[cfg(test)]
     #[must_use]
     pub(crate) fn len(&self) -> usize {
         self.strings.read().len()

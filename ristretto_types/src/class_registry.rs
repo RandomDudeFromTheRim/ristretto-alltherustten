@@ -636,7 +636,9 @@ impl ClassRegistry {
         {
             let unloadable = self.unloadable.read();
             for loader_entry in unloadable.loaders.values() {
-                if !loader_entry.loader_weak.is_cleared() && !loader_entry.loader_header.is_null() {
+                if !loader_entry.loader_weak.target_header_raw().is_null()
+                    && !loader_entry.loader_header.is_null()
+                {
                     visit(loader_entry.loader_header.0);
                 }
                 for cls_entry in loader_entry.defined_classes.values() {
@@ -644,7 +646,7 @@ impl ClassRegistry {
                         && !cls_entry
                             .mirror_weak
                             .as_ref()
-                            .is_some_and(GcObjectWeak::is_cleared)
+                            .is_some_and(|w| w.target_header_raw().is_null())
                     {
                         visit(cls_entry.mirror_header.0);
                     }
@@ -656,7 +658,7 @@ impl ClassRegistry {
                     && !cls_entry
                         .mirror_weak
                         .as_ref()
-                        .is_some_and(GcObjectWeak::is_cleared)
+                        .is_some_and(|w| w.target_header_raw().is_null())
                 {
                     visit(cls_entry.mirror_header.0);
                 }
@@ -668,7 +670,7 @@ impl ClassRegistry {
                         && !arr_entry
                             .mirror_weak
                             .as_ref()
-                            .is_some_and(GcObjectWeak::is_cleared)
+                            .is_some_and(|w| w.target_header_raw().is_null())
                     {
                         visit(arr_entry.mirror_header.0);
                     }
@@ -680,7 +682,7 @@ impl ClassRegistry {
                     && !cls_entry
                         .mirror_weak
                         .as_ref()
-                        .is_some_and(GcObjectWeak::is_cleared)
+                        .is_some_and(|w| w.target_header_raw().is_null())
                 {
                     visit(cls_entry.mirror_header.0);
                 }

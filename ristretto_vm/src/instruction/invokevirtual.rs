@@ -121,7 +121,7 @@ pub(crate) async fn select_virtual_target_for_thread(
             }
         };
         let class_name = target.declaring_class.name();
-        let method_name = resolution.method_name.as_str();
+        let method_name = resolution.method_name();
         if target.method.is_static() {
             return Err(JavaError::IncompatibleClassChangeError(
                 ["Method ", class_name, ".", method_name, " is static"].concat(),

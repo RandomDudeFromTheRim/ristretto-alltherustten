@@ -377,7 +377,11 @@ impl ModuleSystem {
         let (mut defined, slot) = {
             let modules = self.modules.read();
             let stored = modules.get(name)?;
-            if stored.loader.as_ref().is_some_and(GcObjectWeak::is_cleared) {
+            if stored
+                .loader
+                .as_ref()
+                .is_some_and(|w| w.target_header_raw().is_null())
+            {
                 return None;
             }
             stored.snapshot_without_upgrade()
@@ -393,7 +397,12 @@ impl ModuleSystem {
             let modules = self.modules.read();
             modules
                 .values()
-                .filter(|stored| !stored.loader.as_ref().is_some_and(GcObjectWeak::is_cleared))
+                .filter(|stored| {
+                    !stored
+                        .loader
+                        .as_ref()
+                        .is_some_and(|w| w.target_header_raw().is_null())
+                })
                 .map(StoredModule::snapshot_without_upgrade)
                 .collect()
         };
@@ -529,7 +538,10 @@ impl ModuleSystem {
             let mut found = None;
             for module in modules.values() {
                 if module.packages.contains(&dot_package)
-                    && !module.loader.as_ref().is_some_and(GcObjectWeak::is_cleared)
+                    && !module
+                        .loader
+                        .as_ref()
+                        .is_some_and(|w| w.target_header_raw().is_null())
                 {
                     found.clone_from(&module.module_object);
                     break;
@@ -539,7 +551,10 @@ impl ModuleSystem {
                 && let Some(module_name) =
                     self.resolved_configuration.find_module_for_package(package)
                 && let Some(module) = modules.get(module_name)
-                && !module.loader.as_ref().is_some_and(GcObjectWeak::is_cleared)
+                && !module
+                    .loader
+                    .as_ref()
+                    .is_some_and(|w| w.target_header_raw().is_null())
             {
                 found.clone_from(&module.module_object);
             }
