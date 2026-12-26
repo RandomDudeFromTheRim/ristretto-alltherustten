@@ -667,7 +667,7 @@ fn async_tier1_compile_enabled() -> bool {
     *ENABLED.get_or_init(|| {
         std::env::var("RISTRETTO_ASYNC_JIT")
             .map(|value| !matches!(value.as_str(), "0" | "false" | "off"))
-            .unwrap_or(false)
+            .unwrap_or(true)
     })
 }
 
@@ -2644,7 +2644,7 @@ impl Compiler {
                     .filter(|value| (1..=16).contains(value))
                     .unwrap_or_else(|| {
                         std::thread::available_parallelism()
-                            .map_or(2, |n| (n.get() / 4).clamp(2, 4))
+                            .map_or(2, |n| (n.get() / 2).clamp(2, 6))
                     });
                 for idx in 0..worker_count {
                     let rx_clone = Arc::clone(&shared_rx);

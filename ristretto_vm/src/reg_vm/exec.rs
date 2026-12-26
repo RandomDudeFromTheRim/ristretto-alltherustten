@@ -2235,40 +2235,48 @@ pub(crate) fn execute_reg_batch<const ACCOUNT: bool>(
                 crate::boot_profile::record_reg_invoke_outcome(
                     crate::boot_profile::RegInvokeOutcome::ColdCallBoundary,
                 );
-                let boundary_kind = if intrinsic.is_some() {
-                    crate::boot_profile::ColdCallBoundaryKind::IntrinsicSlow
-                } else if target_method.is_native() {
-                    crate::boot_profile::ColdCallBoundaryKind::Native
-                } else if target_method.is_abstract() {
-                    crate::boot_profile::ColdCallBoundaryKind::Abstract
-                } else if target_method
-                    .access_flags()
-                    .contains(MethodAccessFlags::SYNCHRONIZED)
-                {
-                    crate::boot_profile::ColdCallBoundaryKind::Synchronized
-                } else if let Some(compiler) = vm.compiler() {
-                    if compiler.lookup_fast_compiled(&target_method).is_some() {
+                let mut compiled_fn_opt = None;
+                let can_try_fast = intrinsic.is_none()
+                    && !target_method.is_native()
+                    && !target_method.is_abstract()
+                    && !target_method
+                        .access_flags()
+                        .contains(MethodAccessFlags::SYNCHRONIZED);
+                if can_try_fast && let Some(compiler) = vm.compiler() {
+                    compiled_fn_opt = compiler.lookup_fast_compiled(&target_method);
+                }
+                if crate::boot_profile::enabled() {
+                    let boundary_kind = if intrinsic.is_some() {
+                        crate::boot_profile::ColdCallBoundaryKind::IntrinsicSlow
+                    } else if target_method.is_native() {
+                        crate::boot_profile::ColdCallBoundaryKind::Native
+                    } else if target_method.is_abstract() {
+                        crate::boot_profile::ColdCallBoundaryKind::Abstract
+                    } else if target_method
+                        .access_flags()
+                        .contains(MethodAccessFlags::SYNCHRONIZED)
+                    {
+                        crate::boot_profile::ColdCallBoundaryKind::Synchronized
+                    } else if compiled_fn_opt.is_some() {
                         crate::boot_profile::ColdCallBoundaryKind::CompiledFast
-                    } else if compiler.is_fast_rejected(&target_class, &target_method) {
-                        crate::boot_profile::ColdCallBoundaryKind::Rejected
+                    } else if let Some(compiler) = vm.compiler() {
+                        if compiler.is_fast_rejected(&target_class, &target_method) {
+                            crate::boot_profile::ColdCallBoundaryKind::Rejected
+                        } else {
+                            crate::boot_profile::ColdCallBoundaryKind::UncompiledEligible
+                        }
                     } else {
-                        crate::boot_profile::ColdCallBoundaryKind::UncompiledEligible
-                    }
-                } else {
-                    crate::boot_profile::ColdCallBoundaryKind::NoCompiler
-                };
-                crate::boot_profile::record_cold_call_boundary(boundary_kind);
+                        crate::boot_profile::ColdCallBoundaryKind::NoCompiler
+                    };
+                    crate::boot_profile::record_cold_call_boundary(boundary_kind);
+                }
                 #[cfg(not(target_family = "wasm"))]
-                if matches!(
-                    boundary_kind,
-                    crate::boot_profile::ColdCallBoundaryKind::CompiledFast
-                ) && stack.reg_window.frames.len() == 1
+                if let Some(function) = compiled_fn_opt
+                    && stack.reg_window.frames.len() == 1
                     && !in_continuation
                     && !thread.has_mounted_continuation()
                     && !vm.is_debug_active()
                     && crate::fast_jit::can_try_execute_fast_sync(vm)
-                    && let Some(compiler) = vm.compiler()
-                    && let Some(function) = compiler.lookup_fast_compiled(&target_method)
                 {
                     if let Some(root_entry) = stack.entries.last() {
                         root_entry

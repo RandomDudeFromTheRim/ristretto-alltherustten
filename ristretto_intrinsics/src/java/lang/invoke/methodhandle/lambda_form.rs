@@ -9,7 +9,216 @@ use ristretto_macros::async_method;
 use ristretto_types::Error::InternalError;
 use ristretto_types::{JavaObject, Parameters, Result, Thread};
 use ahash::AHashMap;
+use parking_lot::RwLock as ParkingRwLock;
+use ristretto_types::VM;
 use std::sync::{Arc, OnceLock, RwLock};
+
+const LF_CACHE_SHARDS: usize = 16;
+const LF_CACHE_MAX_PER_SHARD: usize = 1024;
+
+#[derive(Clone, Copy)]
+enum LfIntrinsicKind {
+    None,
+    Identity,
+    Zero(u8), // 0=null/obj, 1=int, 2=long, 3=float, 4=double
+}
+
+#[derive(Clone, Copy)]
+enum CachedLfArg {
+    Local(usize),
+    Const { arg_idx: usize, unbox_prim: bool },
+}
+
+struct CachedLfStep {
+    intrinsic: LfIntrinsicKind,
+    expected_object_return: bool,
+    args: Box<[CachedLfArg]>,
+}
+
+struct CachedLfPlan {
+    arity: usize,
+    steps: Box<[Option<CachedLfStep>]>,
+}
+
+struct LambdaFormPlanCache {
+    shards: [ParkingRwLock<AHashMap<i64, (i64, usize, usize, Arc<CachedLfPlan>)>>; LF_CACHE_SHARDS],
+}
+
+impl LambdaFormPlanCache {
+    fn new() -> Self {
+        Self {
+            shards: std::array::from_fn(|_| ParkingRwLock::new(AHashMap::new())),
+        }
+    }
+
+    #[inline]
+    fn shard_idx(id: i64) -> usize {
+        ((id.cast_unsigned() >> 4) as usize) & (LF_CACHE_SHARDS - 1)
+    }
+
+    #[inline]
+    fn get(
+        &self,
+        form_id: i64,
+        names_id: i64,
+        names_len: usize,
+        arity: usize,
+    ) -> Option<Arc<CachedLfPlan>> {
+        let shard = self.shards[Self::shard_idx(form_id)].read();
+        let (cached_names_id, cached_len, cached_arity, plan) = shard.get(&form_id)?;
+        if *cached_names_id == names_id && *cached_len == names_len && *cached_arity == arity {
+            Some(Arc::clone(plan))
+        } else {
+            None
+        }
+    }
+
+    fn insert(
+        &self,
+        form_id: i64,
+        names_id: i64,
+        names_len: usize,
+        arity: usize,
+        plan: Arc<CachedLfPlan>,
+    ) {
+        let mut shard = self.shards[Self::shard_idx(form_id)].write();
+        if shard.len() < LF_CACHE_MAX_PER_SHARD || shard.contains_key(&form_id) {
+            shard.insert(form_id, (names_id, names_len, arity, plan));
+        }
+    }
+}
+
+#[inline]
+fn value_obj_id(v: &Value) -> Option<i64> {
+    match v {
+        Value::Object(Some(obj)) => Some(obj.identity().to_i64()),
+        _ => None,
+    }
+}
+
+fn zero_kind_from_type(type_val: Option<&Value>) -> u8 {
+    let Some(tv) = type_val else {
+        return 0;
+    };
+    if tv.is_null() {
+        return 0;
+    }
+    if let Ok(bt) = tv.as_i32() {
+        return match bt {
+            1 => 1,
+            2 => 2,
+            3 => 3,
+            4 => 4,
+            _ => 0,
+        };
+    }
+    if let Ok(obj_ref) = tv.as_object_ref()
+        && obj_ref.class().name() == "java/lang/invoke/LambdaForm$BasicType"
+        && let Ok(ord) = obj_ref.value("ordinal").and_then(|v| v.as_i32())
+    {
+        return match ord {
+            1 => 1,
+            2 => 2,
+            3 => 3,
+            4 => 4,
+            _ => 0,
+        };
+    }
+    0
+}
+
+#[inline]
+fn value_from_zero_kind(kind: u8) -> Value {
+    match kind {
+        1 => Value::Int(0),
+        2 => Value::Long(0),
+        3 => Value::Float(0.0),
+        4 => Value::Double(0.0),
+        _ => Value::Object(None),
+    }
+}
+
+fn build_lf_plan(arity: usize, names: &Value, names_len: usize) -> Result<Arc<CachedLfPlan>> {
+    let mut steps = Vec::with_capacity(names_len.saturating_sub(arity));
+    for index in arity..names_len {
+        let name = {
+            let guard = names.as_reference()?;
+            let ristretto_classloader::FlatReference::Array(array) = &*guard else {
+                return Err(InternalError("LambdaForm names must be a reference array".into()));
+            };
+            array.get(index).unwrap_or(Value::Object(None))
+        };
+        if name.is_null() {
+            steps.push(None);
+            continue;
+        }
+        let (args_val, function, type_val_opt) = {
+            let name_ref = name.as_object_ref()?;
+            (
+                name_ref.value("arguments")?,
+                name_ref.value("function")?,
+                name_ref.value("type").ok(),
+            )
+        };
+        let args_elements = get_object_array_elements(&args_val)?;
+        let (intrinsic_name, param_is_primitive) = {
+            let function_ref = function.as_object_ref()?;
+            let intrinsic_name = if let Ok(intrinsic_name_val) = function_ref.value("intrinsicName")
+                && !intrinsic_name_val.is_null()
+            {
+                intrinsic_name_val
+                    .as_object_ref()
+                    .and_then(|obj| obj.value("name"))
+                    .and_then(|v| v.as_string())
+                    .ok()
+            } else {
+                None
+            };
+            let member = function_ref.value("member")?;
+            let resolved_handle = function_ref.value("resolvedHandle").ok();
+            let param_is_primitive = named_function_param_is_primitive_cached(
+                &function,
+                &member,
+                resolved_handle.as_ref(),
+                intrinsic_name.as_deref(),
+                type_val_opt.as_ref(),
+            );
+            (intrinsic_name, param_is_primitive)
+        };
+        let intrinsic = match intrinsic_name.as_deref() {
+            Some("IDENTITY") => LfIntrinsicKind::Identity,
+            Some("ZERO") => LfIntrinsicKind::Zero(zero_kind_from_type(type_val_opt.as_ref())),
+            _ => LfIntrinsicKind::None,
+        };
+        let expected_object_return = type_val_opt.as_ref().is_some_and(is_object_type);
+        let mut arg_plans = Vec::with_capacity(args_elements.len());
+        for (arg_idx, arg_val) in args_elements.iter().enumerate() {
+            if !arg_val.is_null()
+                && let Ok(arg_ref) = arg_val.as_object_ref()
+                && arg_ref.class().name() == "java/lang/invoke/LambdaForm$Name"
+            {
+                let local_idx = usize::try_from(arg_ref.value("index")?.as_i32()?)?;
+                arg_plans.push(CachedLfArg::Local(local_idx));
+            } else {
+                let unbox_prim = param_is_primitive
+                    .as_ref()
+                    .and_then(|flags| flags.get(arg_idx))
+                    .copied()
+                    .unwrap_or(false);
+                arg_plans.push(CachedLfArg::Const { arg_idx, unbox_prim });
+            }
+        }
+        steps.push(Some(CachedLfStep {
+            intrinsic,
+            expected_object_return,
+            args: arg_plans.into_boxed_slice(),
+        }));
+    }
+    Ok(Arc::new(CachedLfPlan {
+        arity,
+        steps: steps.into_boxed_slice(),
+    }))
+}
 
 /// Interpret a `LambdaForm` by executing its names array.
 /// This is an alternative to dispatching through Holder methods, which avoids the argument layout
@@ -45,49 +254,172 @@ pub(super) async fn interpret_lambda_form_slice<T: Thread + 'static>(
         (arity, result_index, names, names_len)
     };
 
+    let vm = thread.vm()?;
+    let lf_cache = vm.resource_manager().get_or_init(LambdaFormPlanCache::new)?;
+    let form_id = value_obj_id(form);
+    let names_id = value_obj_id(&names);
+    let plan = if let (Some(fid), Some(nid)) = (form_id, names_id) {
+        if let Some(cached) = lf_cache.get(fid, nid, names_len, arity) {
+            cached
+        } else {
+            let built = build_lf_plan(arity, &names, names_len)?;
+            lf_cache.insert(fid, nid, names_len, arity, Arc::clone(&built));
+            built
+        }
+    } else {
+        build_lf_plan(arity, &names, names_len)?
+    };
+
     // Create the values array initialized with input arguments
     let mut values: Vec<Value> = Vec::with_capacity(names_len);
-
-    // First `arity` entries are the input arguments
     for (i, arg) in input_args.iter().cloned().enumerate() {
-        if i >= arity {
+        if i >= plan.arity {
             break;
         }
         values.push(arg);
     }
-
-    // Pad with nulls if we don't have enough input arguments
-    while values.len() < arity {
+    while values.len() < plan.arity {
         values.push(Value::Object(None));
     }
     drop(mh_header);
 
-    // Execute each Name beyond the input parameters
+    // Execute each pre-decoded Name step beyond the input parameters
     let mh_loop = mh_profile::enter(Phase::LambdaNameLoop);
-    for index in arity..names_len {
-        let name = {
-            let guard = names.as_reference()?;
-            let ristretto_classloader::FlatReference::Array(array) = &*guard else {
-                return Err(InternalError("LambdaForm names must be a reference array".into()));
-            };
-            array.get(index).unwrap_or(Value::Object(None))
-        };
-        if name.is_null() {
+    for (step_offset, step_opt) in plan.steps.iter().enumerate() {
+        let Some(step) = step_opt else {
             values.push(Value::Object(None));
             continue;
-        }
+        };
+        let index = plan.arity + step_offset;
+        mh_profile::count_entry(mh_profile::COUNT_NAME_ENTRY);
 
-        let result = match interpret_name(thread.clone(), &name, &values).await {
-            Ok(v) => v,
-            Err(e) => {
-                return Err(e);
+        let result = match step.intrinsic {
+            LfIntrinsicKind::Zero(zero_kind) => value_from_zero_kind(zero_kind),
+            LfIntrinsicKind::Identity => {
+                if let Some(&first_arg) = step.args.first() {
+                    match first_arg {
+                        CachedLfArg::Local(idx) => {
+                            bounds::index(&values, idx, "LambdaForm name")?.clone()
+                        }
+                        CachedLfArg::Const { arg_idx, unbox_prim } => {
+                            let name = {
+                                let guard = names.as_reference()?;
+                                let ristretto_classloader::FlatReference::Array(array) = &*guard else {
+                                    return Err(InternalError("LambdaForm names must be a reference array".into()));
+                                };
+                                array.get(index).unwrap_or(Value::Object(None))
+                            };
+                            let args_val = name.as_object_ref()?.value("arguments")?;
+                            let guard = args_val.as_reference()?;
+                            let ristretto_classloader::FlatReference::Array(arr) = &*guard else {
+                                return Err(InternalError("Name arguments must be array".into()));
+                            };
+                            let raw = arr.get(arg_idx).unwrap_or(Value::Object(None));
+                            if unbox_prim && !raw.is_null() {
+                                unbox_if_wrapper(&raw)?
+                            } else {
+                                raw
+                            }
+                        }
+                    }
+                } else {
+                    Value::Object(None)
+                }
+            }
+            LfIntrinsicKind::None => {
+                let mh_decode = mh_profile::enter(Phase::NameDecode);
+                let name = {
+                    let guard = names.as_reference()?;
+                    let ristretto_classloader::FlatReference::Array(array) = &*guard else {
+                        return Err(InternalError("LambdaForm names must be a reference array".into()));
+                    };
+                    array.get(index).unwrap_or(Value::Object(None))
+                };
+                let (member, resolved_handle, const_args_arr) = {
+                    let name_ref = name.as_object_ref()?;
+                    let function = name_ref.value("function")?;
+                    let function_ref = function.as_object_ref()?;
+                    let member = function_ref.value("member")?;
+                    let resolved_handle = if member.is_null() {
+                        function_ref.value("resolvedHandle").ok()
+                    } else {
+                        None
+                    };
+                    let has_const = step
+                        .args
+                        .iter()
+                        .any(|a| matches!(a, CachedLfArg::Const { .. }));
+                    let const_args_arr = if has_const {
+                        Some(name_ref.value("arguments")?)
+                    } else {
+                        None
+                    };
+                    (member, resolved_handle, const_args_arr)
+                };
+                drop(mh_decode);
+
+                let mh_resolve = mh_profile::enter(Phase::NameResolveArgs);
+                let mut resolved_args: Vec<Value> = Vec::with_capacity(step.args.len());
+                for &arg_plan in step.args.iter() {
+                    match arg_plan {
+                        CachedLfArg::Local(idx) => {
+                            resolved_args
+                                .push(bounds::index(&values, idx, "LambdaForm name")?.clone());
+                        }
+                        CachedLfArg::Const {
+                            arg_idx,
+                            unbox_prim,
+                        } => {
+                            let raw = if let Some(arr_val) = &const_args_arr {
+                                let guard = arr_val.as_reference()?;
+                                let ristretto_classloader::FlatReference::Array(arr) = &*guard else {
+                                    return Err(InternalError("Name arguments must be array".into()));
+                                };
+                                arr.get(arg_idx).unwrap_or(Value::Object(None))
+                            } else {
+                                Value::Object(None)
+                            };
+                            if unbox_prim && !raw.is_null() {
+                                resolved_args.push(unbox_if_wrapper(&raw)?);
+                            } else {
+                                resolved_args.push(raw);
+                            }
+                        }
+                    }
+                }
+                drop(mh_resolve);
+
+                let mh_invoke = mh_profile::enter(Phase::NameInvoke);
+                let invoked = if !member.is_null() {
+                    call_method_handle_target(thread.clone(), &member, resolved_args).await?
+                } else if let Some(handle) = resolved_handle.filter(|v| !v.is_null()) {
+                    let mut call_args = Vec::with_capacity(resolved_args.len() + 1);
+                    call_args.push(handle);
+                    call_args.extend(resolved_args);
+                    invoke_handle(thread.clone(), Parameters::new(call_args), "invokeBasic")
+                        .await?
+                        .unwrap_or_else(Value::null)
+                } else {
+                    return Err(InternalError(
+                        "NamedFunction has neither member nor resolvedHandle - cannot invoke"
+                            .to_string(),
+                    ));
+                };
+                drop(mh_invoke);
+
+                if step.expected_object_return && is_primitive(&invoked) {
+                    let _mh_box = mh_profile::enter(Phase::NameBox);
+                    box_primitive(&thread, invoked).await?
+                } else {
+                    invoked
+                }
             }
         };
         values.push(result);
     }
     drop(mh_loop);
 
-    // Return the result
+    // Return the result (always use live `result_index` read from `form` in case it was mutated)
     let _mh_result = mh_profile::enter(Phase::LambdaResult);
     if result_index < 0 {
         Ok(Value::Object(None))
@@ -103,124 +435,6 @@ pub(super) async fn interpret_lambda_form_slice<T: Thread + 'static>(
             )))
         }
     }
-}
-
-/// Interpret a single `Name` from a `LambdaForm`'s names array.
-#[async_method]
-async fn interpret_name<T: Thread + 'static>(
-    thread: Arc<T>,
-    name: &Value,
-    values: &[Value],
-) -> Result<Value> {
-    mh_profile::count_entry(mh_profile::COUNT_NAME_ENTRY);
-    let mh_decode = mh_profile::enter(Phase::NameDecode);
-    let (args_elements, function, type_val_opt) = {
-        let name_ref = name.as_object_ref()?;
-        let args = name_ref.value("arguments")?;
-        let args_elements = get_object_array_elements(&args)?;
-        let function = name_ref.value("function")?;
-        let type_val_opt = name_ref.value("type").ok();
-        (args_elements, function, type_val_opt)
-    };
-
-    // Extract function information before resolving arguments so wrapper constants are only
-    // unboxed when the target parameter expects a primitive type.
-    let (intrinsic_name, member, resolved_handle, param_is_primitive) = {
-        let function_ref = function.as_object_ref()?;
-
-        // Check for intrinsic operations first by enum name (ordinals differ across JDKs;
-        // e.g. on Java 11, ordinal 1 is GUARD_WITH_CATCH while IDENTITY is ordinal 8).
-        let intrinsic_name = if let Ok(intrinsic_name_val) = function_ref.value("intrinsicName")
-            && !intrinsic_name_val.is_null()
-        {
-            intrinsic_name_val
-                .as_object_ref()
-                .and_then(|obj| obj.value("name"))
-                .and_then(|v| v.as_string())
-                .ok()
-        } else {
-            None
-        };
-
-        let member = function_ref.value("member")?;
-        let resolved_handle = function_ref.value("resolvedHandle").ok();
-    let param_is_primitive = named_function_param_is_primitive_cached(
-            &function,
-            &member,
-            resolved_handle.as_ref(),
-            intrinsic_name.as_deref(),
-            type_val_opt.as_ref(),
-        );
-        (intrinsic_name, member, resolved_handle, param_is_primitive)
-    };
-    drop(mh_decode);
-
-    // Resolve each argument; if it's a Name, look it up in values.
-    let mh_resolve = mh_profile::enter(Phase::NameResolveArgs);
-    let mut resolved_args: Vec<Value> = Vec::with_capacity(args_elements.len());
-    for (arg_index, arg_val) in args_elements.iter().enumerate() {
-        let expects_primitive = param_is_primitive
-            .as_ref()
-            .and_then(|flags| flags.get(arg_index))
-            .copied()
-            .unwrap_or(false);
-        let resolved = resolve_lambda_form_argument(arg_val, values, expects_primitive)?;
-        resolved_args.push(resolved);
-    }
-    drop(mh_resolve);
-
-    // Handle intrinsic operations
-    if let Some(intrinsic) = &intrinsic_name {
-        match intrinsic.as_str() {
-            "IDENTITY" => {
-                if let Some(arg) = resolved_args.first() {
-                    return Ok(arg.clone());
-                }
-                return Ok(Value::Object(None));
-            }
-            "ZERO" => {
-                if let Some(type_val) = &type_val_opt
-                    && !type_val.is_null()
-                {
-                    return Ok(get_zero_value(type_val));
-                }
-                return Ok(Value::Object(None));
-            }
-            // NONE and other intrinsics; fall through to regular dispatch
-            _ => {}
-        }
-    }
-
-    // Invoke via `member` if present; otherwise fall back to `resolvedHandle` (used by
-    // NamedFunction(MethodHandle) constructors on Java 8/11 such as asCollector/spreadInvoker).
-    let mh_invoke = mh_profile::enter(Phase::NameInvoke);
-    let result = if !member.is_null() {
-        call_method_handle_target(thread.clone(), &member, resolved_args).await?
-    } else if let Some(handle) = resolved_handle.filter(|v| !v.is_null()) {
-        let mut call_args = Vec::with_capacity(resolved_args.len() + 1);
-        call_args.push(handle);
-        call_args.extend(resolved_args);
-        invoke_handle(thread.clone(), Parameters::new(call_args), "invokeBasic")
-            .await?
-            .unwrap_or_else(Value::null)
-    } else {
-        return Err(InternalError(
-            "NamedFunction has neither member nor resolvedHandle - cannot invoke".to_string(),
-        ));
-    };
-    drop(mh_invoke);
-
-    // Check if we need to box the result based on the Name's expected type
-    let _mh_box = mh_profile::enter(Phase::NameBox);
-    if let Some(type_val) = &type_val_opt {
-        let expected_object = is_object_type(type_val);
-        if expected_object && is_primitive(&result) {
-            // Box the primitive result
-            return box_primitive(&thread, result).await;
-        }
-    }
-
-    Ok(result)
 }
 
 /// Get elements from an object array Value
@@ -477,13 +691,9 @@ pub(super) fn resolve_lambda_form_argument(
         return Ok(arg_val.clone());
     }
 
-    // Check if this is a Name (index reference to earlier value)
-    let class_name = get_object_class_name(arg_val);
-
-    if let Some(name) = class_name {
-        if name == "java/lang/invoke/LambdaForm$Name" {
-            // It's a Name; get its index and look up the value
-            let arg_ref = arg_val.as_object_ref()?;
+    // Check if this is a Name (index reference to earlier value) without allocating a String.
+    if let Ok(arg_ref) = arg_val.as_object_ref() {
+        if arg_ref.class().name() == "java/lang/invoke/LambdaForm$Name" {
             let index = usize::try_from(arg_ref.value("index")?.as_i32()?)?;
             return Ok(bounds::index(values, index, "LambdaForm name")?.clone());
         }

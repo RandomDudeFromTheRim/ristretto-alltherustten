@@ -125,10 +125,14 @@ pub(super) fn is_daemon_blocking_method(class: &Class, method: &Method) -> bool 
 /// (so it must execute via normal VM dispatch rather than direct fast-JIT calls or inlining).
 pub(crate) fn is_stack_sensitive_method(class: &Class, method: &Method) -> bool {
     let cname = class.name();
-    let is_reflect_accessor = cname.starts_with("jdk/internal/reflect/Direct")
+    let is_reflect_safe_helper = cname.starts_with("jdk/internal/reflect/Direct")
         || cname.starts_with("jdk/internal/reflect/MethodHandle")
-        || cname.starts_with("jdk/internal/reflect/Delegating");
-    if (cname.starts_with("jdk/internal/reflect/") && !is_reflect_accessor)
+        || cname.starts_with("jdk/internal/reflect/Delegating")
+        || cname == "jdk/internal/reflect/ReflectionFactory"
+        || cname.starts_with("jdk/internal/reflect/ReflectionFactory$")
+        || (cname == "jdk/internal/reflect/Reflection"
+            && method.name() != "getCallerClass");
+    if (cname.starts_with("jdk/internal/reflect/") && !is_reflect_safe_helper)
         || cname.starts_with("sun/reflect/")
         || cname == "java/security/AccessController"
         || cname == "java/lang/SecurityManager"

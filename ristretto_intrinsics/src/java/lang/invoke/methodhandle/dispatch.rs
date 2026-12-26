@@ -4,6 +4,8 @@ use crate::bounds;
 use crate::mh_profile::{self, Phase};
 use crate::java::lang::class::get_class_name;
 use crate::java::lang::invoke::methodhandlenatives::{MemberNameFlags, member_field_offset};
+use ahash::AHashMap;
+use parking_lot::RwLock;
 use ristretto_classfile::{CONSTRUCTOR_NAME, JavaStr, ReferenceKind};
 use ristretto_classloader::{Class, Object, ResolvedMethod, Value};
 use ristretto_macros::async_method;
@@ -12,6 +14,86 @@ use ristretto_types::JavaError::NullPointerException;
 use ristretto_types::{ClassRegistry, Result, Thread, VM, method_resolution};
 use std::sync::Arc;
 use tracing::debug;
+
+const MEMBER_CACHE_SHARDS: usize = 16;
+const MEMBER_CACHE_MAX_PER_SHARD: usize = 2048;
+
+#[derive(Clone)]
+enum CachedMemberTarget {
+    Holder(Arc<str>),
+    Field {
+        target_class: Arc<Class>,
+        reference_kind: ReferenceKind,
+        slot: usize,
+    },
+    Method {
+        target_class: Arc<Class>,
+        reference_kind: ReferenceKind,
+        member_name: Arc<str>,
+        descriptor: Arc<str>,
+        static_target: Option<ResolvedMethod>,
+    },
+}
+
+struct MemberDispatchCache {
+    members: [RwLock<AHashMap<i64, (i64, i32, CachedMemberTarget)>>; MEMBER_CACHE_SHARDS],
+    method_types: [RwLock<AHashMap<i64, Arc<str>>>; MEMBER_CACHE_SHARDS],
+}
+
+impl MemberDispatchCache {
+    fn new() -> Self {
+        Self {
+            members: std::array::from_fn(|_| RwLock::new(AHashMap::new())),
+            method_types: std::array::from_fn(|_| RwLock::new(AHashMap::new())),
+        }
+    }
+
+    #[inline]
+    fn shard_idx(id: i64) -> usize {
+        ((id.cast_unsigned() >> 4) as usize) & (MEMBER_CACHE_SHARDS - 1)
+    }
+
+    #[inline]
+    fn get_member(&self, member_id: i64, clazz_id: i64, flags: i32) -> Option<CachedMemberTarget> {
+        let shard = self.members[Self::shard_idx(member_id)].read();
+        let (cached_clazz, cached_flags, target) = shard.get(&member_id)?;
+        if *cached_clazz == clazz_id && *cached_flags == flags {
+            Some(target.clone())
+        } else {
+            None
+        }
+    }
+
+    fn insert_member(&self, member_id: i64, clazz_id: i64, flags: i32, target: CachedMemberTarget) {
+        let mut shard = self.members[Self::shard_idx(member_id)].write();
+        if shard.len() < MEMBER_CACHE_MAX_PER_SHARD || shard.contains_key(&member_id) {
+            shard.insert(member_id, (clazz_id, flags, target));
+        }
+    }
+
+    #[inline]
+    fn get_method_type(&self, mt_id: i64) -> Option<Arc<str>> {
+        self.method_types[Self::shard_idx(mt_id)]
+            .read()
+            .get(&mt_id)
+            .cloned()
+    }
+
+    fn insert_method_type(&self, mt_id: i64, desc: Arc<str>) {
+        let mut shard = self.method_types[Self::shard_idx(mt_id)].write();
+        if shard.len() < MEMBER_CACHE_MAX_PER_SHARD || shard.contains_key(&mt_id) {
+            shard.insert(mt_id, desc);
+        }
+    }
+}
+
+#[inline]
+fn value_object_id(value: &Value) -> Option<i64> {
+    match value {
+        Value::Object(Some(obj)) => Some(obj.identity().to_i64()),
+        _ => None,
+    }
+}
 
 /// Finds a method in the class hierarchy, starting with the target class and falling back
 /// to the receiver's class hierarchy if not found.
@@ -114,20 +196,31 @@ pub(super) async fn method_type_descriptor<T: Thread + 'static>(
     thread: &Arc<T>,
     method_type: &Value,
 ) -> Result<String> {
-    let cached = method_type.as_object_ref()?.value("methodDescriptor").ok();
-    if let Some(descriptor) = cached.filter(|value| !value.is_null()) {
-        return Ok(descriptor.as_string()?);
+    let vm = thread.vm()?;
+    let cache = vm.resource_manager().get_or_init(MemberDispatchCache::new)?;
+    if let Some(mt_id) = value_object_id(method_type)
+        && let Some(cached) = cache.get_method_type(mt_id)
+    {
+        return Ok(cached.to_string());
     }
-    thread
-        .invoke(
-            "java.lang.invoke.MethodType",
-            "toMethodDescriptorString()Ljava/lang/String;",
-            std::slice::from_ref(method_type),
-        )
-        .await?
-        .ok_or_else(|| InternalError("Invalid MethodType".to_string()))?
-        .as_string()
-        .map_err(Into::into)
+    let cached = method_type.as_object_ref()?.value("methodDescriptor").ok();
+    let result = if let Some(descriptor) = cached.filter(|value| !value.is_null()) {
+        descriptor.as_string()?
+    } else {
+        thread
+            .invoke(
+                "java.lang.invoke.MethodType",
+                "toMethodDescriptorString()Ljava/lang/String;",
+                std::slice::from_ref(method_type),
+            )
+            .await?
+            .ok_or_else(|| InternalError("Invalid MethodType".to_string()))?
+            .as_string()?
+    };
+    if let Some(mt_id) = value_object_id(method_type) {
+        cache.insert_method_type(mt_id, Arc::from(result.as_str()));
+    }
+    Ok(result)
 }
 
 /// Helper: Actually invokes the target referenced by a `MethodHandle`.
@@ -137,19 +230,156 @@ pub async fn call_method_handle_target<T: Thread + 'static>(
     thread: Arc<T>,
     member: &Value,
     mut arguments: Vec<Value>,
-    ) -> Result<Value> {
+) -> Result<Value> {
     let _mh_total = mh_profile::enter(Phase::TargetTotal);
-    let mh_decode = mh_profile::enter(Phase::TargetDecode);
-    let (member_class, member_type, member_name, member_descriptor, flags) = {
+    let mut mh_decode = mh_profile::enter(Phase::TargetDecode);
+    let vm = thread.vm()?;
+    let cache = vm.resource_manager().get_or_init(MemberDispatchCache::new)?;
+    let member_id = value_object_id(member);
+    let (member_class, flags) = {
         let member = member.as_object_ref()?;
-        let class = member.value("clazz")?;
+        (member.value("clazz")?, member.value("flags")?.as_i32()?)
+    };
+    let clazz_id = value_object_id(&member_class);
+
+    // Fast path: reuse pre-decoded, validated MemberName target without string allocations,
+    // ClassRegistry lookups, MethodType descriptor conversion, or static method re-resolution.
+    if let (Some(mid), Some(cid)) = (member_id, clazz_id)
+        && let Some(cached) = cache.get_member(mid, cid, flags)
+    {
+        drop(mh_decode.take());
+        match cached {
+            CachedMemberTarget::Holder(holder_method_name) => {
+                let _mh_holder = mh_profile::enter(Phase::HolderDispatch);
+                return dispatch_holder_method(thread, &holder_method_name, arguments).await;
+            }
+            CachedMemberTarget::Field {
+                target_class,
+                reference_kind,
+                slot,
+            } => {
+                let _mh_field = mh_profile::enter(Phase::TargetFieldOps);
+                return match reference_kind {
+                    ReferenceKind::GetStatic => Ok(target_class.static_value(slot)?),
+                    ReferenceKind::PutStatic => {
+                        target_class.set_static_value(
+                            slot,
+                            bounds::index(&arguments, 0, "static field value")?.clone(),
+                        )?;
+                        Ok(Value::Object(None))
+                    }
+                    _ => {
+                        let receiver = bounds::index(&arguments, 0, "field receiver")?;
+                        if receiver.is_null() {
+                            return Err(NullPointerException(Some(format!(
+                                "Null receiver for {}",
+                                target_class.name()
+                            )))
+                            .into());
+                        }
+                        if reference_kind == ReferenceKind::GetField {
+                            Ok(receiver.as_object_ref()?.value(slot)?)
+                        } else {
+                            receiver.as_object_mut()?.set_value(
+                                slot,
+                                bounds::index(&arguments, 1, "field value")?.clone(),
+                            )?;
+                            Ok(Value::Object(None))
+                        }
+                    }
+                };
+            }
+            CachedMemberTarget::Method {
+                target_class,
+                reference_kind,
+                member_name,
+                descriptor,
+                static_target,
+            } => {
+                match reference_kind {
+                    ReferenceKind::InvokeStatic => {
+                        if let Some(target) = static_target {
+                            let mh_exec = mh_profile::enter(Phase::TargetExecute);
+                            let result = thread
+                                .execute(&target.declaring_class, &target.method, &arguments)
+                                .await?;
+                            drop(mh_exec);
+                            return Ok(result.unwrap_or_else(Value::null));
+                        }
+                    }
+                    ReferenceKind::InvokeVirtual | ReferenceKind::InvokeInterface => {
+                        if arguments.is_empty() {
+                            return Err(InternalError(
+                                [
+                                    "InvokeVirtual/Interface requires receiver: ",
+                                    target_class.name(),
+                                    ".",
+                                    &member_name,
+                                    &descriptor,
+                                ]
+                                .concat(),
+                            ));
+                        }
+                        let receiver = arguments.remove(0);
+                        if receiver.is_null() {
+                            return Err(NullPointerException(Some(
+                                [
+                                    "Cannot invoke virtual method ",
+                                    target_class.name(),
+                                    ".",
+                                    &member_name,
+                                    &descriptor,
+                                    " on null",
+                                ]
+                                .concat(),
+                            ))
+                            .into());
+                        }
+                        let mh_lookup = mh_profile::enter(Phase::TargetLookup);
+                        let target = find_method_in_hierarchy(
+                            &thread,
+                            &target_class,
+                            &receiver,
+                            &member_name,
+                            &descriptor,
+                        )
+                        .await?;
+                        drop(mh_lookup);
+                        let mut call_arguments = Vec::with_capacity(arguments.len() + 1);
+                        call_arguments.push(receiver);
+                        call_arguments.extend(arguments);
+                        let mh_exec = mh_profile::enter(Phase::TargetExecute);
+                        let result = thread
+                            .execute(&target.declaring_class, &target.method, &call_arguments)
+                            .await?;
+                        drop(mh_exec);
+                        return Ok(result.unwrap_or_else(Value::null));
+                    }
+                    ReferenceKind::InvokeSpecial | ReferenceKind::NewInvokeSpecial => {
+                        let _mh_special = mh_profile::enter(Phase::TargetSpecial);
+                        return invoke_special(
+                            thread,
+                            target_class,
+                            member_name.to_string(),
+                            descriptor.to_string(),
+                            arguments,
+                            matches!(reference_kind, ReferenceKind::NewInvokeSpecial),
+                        )
+                        .await;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    let (member_type, member_name, member_descriptor) = {
+        let member = member.as_object_ref()?;
         let member_type = member.value("type");
         let member_name = member.value("name")?.as_string()?;
         let member_descriptor = member.value("descriptor");
-        let flags = member.value("flags")?.as_i32()?;
-        (class, member_type, member_name, member_descriptor, flags)
+        (member_type, member_name, member_descriptor)
     };
-    let vm = thread.vm()?;
     let registered_target_class = ClassRegistry::for_vm(&*vm)?.class(&member_class);
     let fallback_holder_name;
     let holder_name = match &registered_target_class {
@@ -165,26 +395,40 @@ pub async fn call_method_handle_target<T: Thread + 'static>(
     // that may have dynamically generated methods not present in the pre-compiled class files.
     // We use the LambdaForm interpreter to dispatch these methods.
     if is_holder_class(holder_name) {
+        if let (Some(mid), Some(cid)) = (member_id, clazz_id) {
+            cache.insert_member(
+                mid,
+                cid,
+                flags,
+                CachedMemberTarget::Holder(Arc::from(member_name.as_str())),
+            );
+        }
         debug!(
             "call_method_handle_target: dispatching to holder method {holder_name}::{member_name}"
         );
-        drop(mh_decode);
+        drop(mh_decode.take());
         let _mh_holder = mh_profile::enter(Phase::HolderDispatch);
         return dispatch_holder_method(thread, &member_name, arguments).await;
     }
 
     debug!("call_method_handle_target: NOT a holder class: {holder_name}");
 
-    drop(mh_decode);
+    drop(mh_decode.take());
     let mh_get_class = mh_profile::enter(Phase::TargetGetClass);
-    let target_class = match crate::java::lang::class::get_class(&*thread, &member_class).await {
-        Ok(c) => c,
-        Err(e) => {
-            debug!(
-                "call_method_handle_target: Failed to load class '{}': {:?}",
-                holder_name, e
-            );
-            return Err(e);
+    let target_class = if let Some(cls) = &registered_target_class
+        && matches!(cls.is_initialized(), Ok(true))
+    {
+        cls.clone()
+    } else {
+        match crate::java::lang::class::get_class(&*thread, &member_class).await {
+            Ok(c) => c,
+            Err(e) => {
+                debug!(
+                    "call_method_handle_target: Failed to load class '{}': {:?}",
+                    holder_name, e
+                );
+                return Err(e);
+            }
         }
     };
     drop(mh_get_class);
@@ -214,6 +458,21 @@ pub async fn call_method_handle_target<T: Thread + 'static>(
     ) {
         let _mh_field = mh_profile::enter(Phase::TargetFieldOps);
         let slot = usize::try_from(member_field_offset(&*thread, member).await?)?;
+        if !target_class.is_unloadable()
+            && matches!(target_class.is_initialized(), Ok(true))
+            && let (Some(mid), Some(cid)) = (member_id, clazz_id)
+        {
+            cache.insert_member(
+                mid,
+                cid,
+                flags,
+                CachedMemberTarget::Field {
+                    target_class: target_class.clone(),
+                    reference_kind,
+                    slot,
+                },
+            );
+        }
         return match reference_kind {
             ReferenceKind::GetStatic => Ok(target_class.static_value(slot)?),
             ReferenceKind::PutStatic => {
@@ -330,6 +589,23 @@ pub async fn call_method_handle_target<T: Thread + 'static>(
             )
             .await?;
             drop(mh_lookup);
+            if !target_class.is_unloadable()
+                && matches!(target_class.is_initialized(), Ok(true))
+                && let (Some(mid), Some(cid)) = (member_id, clazz_id)
+            {
+                cache.insert_member(
+                    mid,
+                    cid,
+                    flags,
+                    CachedMemberTarget::Method {
+                        target_class: target_class.clone(),
+                        reference_kind,
+                        member_name: Arc::from(member_name.as_str()),
+                        descriptor: Arc::from(member_descriptor.as_str()),
+                        static_target: None,
+                    },
+                );
+            }
 
             let mut call_arguments = vec![receiver];
             call_arguments.extend(arguments);
@@ -345,11 +621,17 @@ pub async fn call_method_handle_target<T: Thread + 'static>(
             // For static methods (including static lambda methods), try the target class first
             // If not found and it's a lambda method, try to find it in arguments' class hierarchy
             let mh_lookup = mh_profile::enter(Phase::TargetLookup);
-            let target = match target_class.resolve_method(&member_name, &member_descriptor) {
-                Ok(target) => target,
-                Err(_) if member_name.starts_with("lambda$") => {
-                    // For lambda methods, try to find in argument's class hierarchy
-                    find_static_lambda_method(&thread, &arguments, &member_name, &member_descriptor)
+            let (target, resolved_from_target_class) =
+                match target_class.resolve_method(&member_name, &member_descriptor) {
+                    Ok(target) => (target, true),
+                    Err(_) if member_name.starts_with("lambda$") => {
+                        // For lambda methods, try to find in argument's class hierarchy
+                        let found = find_static_lambda_method(
+                            &thread,
+                            &arguments,
+                            &member_name,
+                            &member_descriptor,
+                        )
                         .ok_or_else(|| {
                             InternalError(
                                 [
@@ -361,11 +643,32 @@ pub async fn call_method_handle_target<T: Thread + 'static>(
                                 ]
                                 .concat(),
                             )
-                        })?
-                }
-                Err(e) => return Err(e.into()),
-            };
+                        })?;
+                        (found, false)
+                    }
+                    Err(e) => return Err(e.into()),
+                };
             drop(mh_lookup);
+            if resolved_from_target_class
+                && !target_class.is_unloadable()
+                && !target.declaring_class.is_unloadable()
+                && matches!(target_class.is_initialized(), Ok(true))
+                && matches!(target.declaring_class.is_initialized(), Ok(true))
+                && let (Some(mid), Some(cid)) = (member_id, clazz_id)
+            {
+                cache.insert_member(
+                    mid,
+                    cid,
+                    flags,
+                    CachedMemberTarget::Method {
+                        target_class: target_class.clone(),
+                        reference_kind,
+                        member_name: Arc::from(member_name.as_str()),
+                        descriptor: Arc::from(member_descriptor.as_str()),
+                        static_target: Some(target.clone()),
+                    },
+                );
+            }
             let mh_exec = mh_profile::enter(Phase::TargetExecute);
             let result = thread
                 .execute(&target.declaring_class, &target.method, &arguments)

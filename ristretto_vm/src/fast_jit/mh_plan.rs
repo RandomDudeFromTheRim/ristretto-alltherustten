@@ -1987,12 +1987,13 @@ impl<'a> PlanBuilder<'a> {
             }
         }
 
-        // 5. Regular InvokeStatic / InvokeSpecial / final InvokeVirtual leaf call.
+        // 5. Regular InvokeStatic / InvokeSpecial / final or ConstObj-bound InvokeVirtual / InvokeInterface leaf call.
         if !matches!(
             ref_kind,
             ReferenceKind::InvokeStatic
                 | ReferenceKind::InvokeSpecial
                 | ReferenceKind::InvokeVirtual
+                | ReferenceKind::InvokeInterface
         ) || is_holder_class(&target_class_name)
         {
             return Ok(None);
@@ -2023,7 +2024,9 @@ impl<'a> PlanBuilder<'a> {
                 }
                 (resolved, false)
             }
-            ReferenceKind::InvokeSpecial | ReferenceKind::InvokeVirtual => {
+            ReferenceKind::InvokeSpecial
+            | ReferenceKind::InvokeVirtual
+            | ReferenceKind::InvokeInterface => {
                 if member_name == "<init>" {
                     return Ok(None);
                 }
@@ -2034,20 +2037,49 @@ impl<'a> PlanBuilder<'a> {
                 if resolved.method.is_static() {
                     return Ok(None);
                 }
-                if ref_kind == ReferenceKind::InvokeVirtual {
-                    let class_final = target_class
-                        .class_file()
-                        .access_flags
-                        .contains(ClassAccessFlags::FINAL);
-                    let method_final = resolved
-                        .method
-                        .access_flags()
-                        .contains(MethodAccessFlags::FINAL);
-                    if !(class_final || method_final || resolved.method.is_private()) {
+                if matches!(
+                    ref_kind,
+                    ReferenceKind::InvokeVirtual | ReferenceKind::InvokeInterface
+                ) {
+                    // If the receiver is a bound constant object (`MethodHandle.bindTo`, bound
+                    // lambdas, event-bus listeners), its exact runtime class is immutable, so we
+                    // can devirtualize `InvokeVirtual` AND `InvokeInterface` directly with zero
+                    // CHA assumptions and zero runtime dispatch cost.
+                    if let Some(PlanVal::Const(recv_val)) = args.first()
+                        && !recv_val.is_null()
+                        && let Ok(recv_obj) = recv_val.as_object_ref()
+                    {
+                        let recv_class = recv_obj.class().clone();
+                        let Ok(selected) = recv_class.select_concrete_method(&resolved) else {
+                            return Ok(None);
+                        };
+                        if selected.method.is_static()
+                            || selected.method.is_abstract()
+                            || (ref_kind == ReferenceKind::InvokeInterface
+                                && !selected.method.is_public())
+                        {
+                            return Ok(None);
+                        }
+                        (selected, false)
+                    } else if ref_kind == ReferenceKind::InvokeVirtual {
+                        let class_final = target_class
+                            .class_file()
+                            .access_flags
+                            .contains(ClassAccessFlags::FINAL);
+                        let method_final = resolved
+                            .method
+                            .access_flags()
+                            .contains(MethodAccessFlags::FINAL);
+                        if !(class_final || method_final || resolved.method.is_private()) {
+                            return Ok(None);
+                        }
+                        (resolved, true)
+                    } else {
                         return Ok(None);
                     }
+                } else {
+                    (resolved, true)
                 }
-                (resolved, true)
             }
             _ => return Ok(None),
         };

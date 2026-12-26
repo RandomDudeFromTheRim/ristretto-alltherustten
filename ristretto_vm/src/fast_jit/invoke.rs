@@ -34,7 +34,7 @@ fn mh_native_min_hits() -> u32 {
             .ok()
             .and_then(|value| value.parse::<u32>().ok())
             .filter(|value| *value > 0)
-            .unwrap_or(64)
+            .unwrap_or(16)
     })
 }
 
